@@ -8,6 +8,8 @@
 const EXTENSION = /\.(pdf|docx?|pptx?|epub|txt|mp3|m4a|wav|ogg|mp4|zip|jpe?g|png)$/i
 // Sites that stamp their name on downloads.
 const SITE = /[\s_([-]*(?<![\p{L}\d])(z-?library|z-?lib(\.org)?|pdf\s?drive(\.com)?|libgen(\.\w+)?|www\.\S+)(?![\p{L}\d])[\s_)\]]*(?=$|[([])/giu
+// The same in brackets with anything else: "(z-library.sk, 1lib.sk, z-lib.sk)".
+const SITE_BRACKETS = /\s*[([][^()[\]]*(?<![\p{L}\d])(z-?lib(rary)?|1lib|pdf\s?drive|libgen)(?![\p{L}\d])[^()[\]]*[)\]]/giu
 // Added by phones and PDF tools, at the end or before the kind Bro Paul adds.
 const TOOL_WORDS = /[\s_-]+((medium[\s_]+)?compressed|copy)(?=\s*$|\s+(lecture notes|past questions)$)/i
 // "(1)", "(2)", " _1": the second download of the same file.
@@ -19,7 +21,7 @@ export function cleanTitle(raw) {
   let t = String(raw || '').trim().replace(EXTENSION, '')
   for (let before = null; before !== t; ) {
     before = t
-    t = t.replace(COPY_NUMBER, '').replace(SITE, ' ').replace(TOOL_WORDS, '').replace(/[\s_]+$/, '')
+    t = t.replace(COPY_NUMBER, '').replace(SITE_BRACKETS, ' ').replace(SITE, ' ').replace(TOOL_WORDS, '').replace(/[\s_]+$/, '')
   }
   t = t
     .replace(/([\p{L}\d])_ (?=\S)/gu, '$1: ') // "Visions_ Is Jesus": a colon a file name can't hold
