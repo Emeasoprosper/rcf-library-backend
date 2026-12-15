@@ -18,6 +18,8 @@ import { resolveUploadCategory } from '../config/driveFolders.js'
 import { queuePreviewGeneration } from './previewQueue.js'
 import { lookupCourse, analyzeResourceFile } from './aiAnalysis.js'
 import { normalizeCourseCode } from '../utils/courseCode.js'
+import { cleanTitle } from '../utils/titles.js'
+import { pdfOwnTitle } from './textExtraction.js'
 import { sendPush } from './pushService.js'
 import { getBotSettings } from './botSettings.js'
 import {
@@ -108,8 +110,9 @@ const ROMAN = ['II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XI
 
 // No two books share an exact title AND author. The same title by a
 // different author is fine; the same author again becomes "… II", "… III".
+// Every uploaded title passes through here, so it's also where it's cleaned.
 export async function uniqueTitle(title, author) {
-  const base = String(title || 'Untitled').replace(/\s+/g, ' ').trim()
+  const base = cleanTitle(title) || 'Untitled'
   const result = await query(
     `SELECT lower(title) AS t FROM resources
      WHERE status <> 'rejected'
@@ -848,7 +851,8 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
     file = { ...mainFile, size: mainFile.buffer.length }
   }
 
-  const hint = `${caption} ${file.originalname || ''}`
+  // Underscores hide a course code ("_MTH102_") from the checks below.
+  const hint = `${caption} ${file.originalname || ''}`.replace(/_+/g, ' ')
   const aiType = ['past_question', 'lecture_notes', 'book'].includes(check.type) ? check.type : check.type === 'handout' ? 'lecture_notes' : null
   let slug = type || guessType(hint) || aiType
   let code =
@@ -860,13 +864,13 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
 
   // Let the AI read the file for a proper title / course / author.
   try {
-    const filenameTitle = (file.originalname || '').replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim()
+    const filenameTitle = cleanTitle(file.originalname) || ''
     const suggestion = await analyzeResourceFile({
       buffer: file.buffer,
       mimetype: file.mimetype,
       extractedText: null,
       resourceTypeSlug: slug || 'other',
-      filenameTitle: /^(whatsapp|img|doc|document|file|scan)\b/i.test(filenameTitle) ? null : filenameTitle,
+      filenameTitle: /^(whatsapp|img|doc|document|file|scan)\b/i.test(filenameTitle) ? null : filenameTitle || null,
     })
     if (suggestion) {
       title = suggestion.title || title
@@ -881,6 +885,8 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
   slug ||= 'other'
   const course = await lookupCourse(code)
   const label = slug === 'past_question' ? 'Past Questions' : slug === 'lecture_notes' ? 'Lecture Notes' : ''
+  title = cleanTitle(title)
+  if (!title && file.mimetype === 'application/pdf' && !allImages) title = await pdfOwnTitle(file.buffer)
   if (!title || /^untitled/i.test(title)) title = [course.code || code, course.title, label].filter(Boolean).join(' ') || 'Shared material'
   if (label && !new RegExp(label.split(' ')[0], 'i').test(title)) title = `${title} ${label}`
   title = await uniqueTitle(title, author)

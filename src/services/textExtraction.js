@@ -5,11 +5,29 @@
 import { fileURLToPath } from 'node:url'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { query } from '../db/pool.js'
+import { cleanTitle } from '../utils/titles.js'
 import { downloadFromStorage, convertOfficeFileToPdf } from './storage.js'
 
 // Same values previewQueue.js uses (must stay a file:// URL for the worker).
 GlobalWorkerOptions.workerSrc = import.meta.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs')
 const STANDARD_FONT_DATA_URL = fileURLToPath(import.meta.resolve('pdfjs-dist/standard_fonts/')) + '/'
+
+// The title saved inside a PDF by whoever made it, or null. For files whose
+// name is only a code; "Microsoft Word - x" and the like don't count.
+export async function pdfOwnTitle(buffer) {
+  let task
+  try {
+    task = getDocument({ data: new Uint8Array(buffer), standardFontDataUrl: STANDARD_FONT_DATA_URL })
+    const doc = await task.promise
+    const { info } = await doc.getMetadata()
+    const title = cleanTitle(info?.Title)
+    return !title || title.length < 4 || title.length > 200 || /^(untitled|microsoft|powerpoint|slide \d|document\d*$|scan)/i.test(title) ? null : title
+  } catch {
+    return null
+  } finally {
+    await task?.destroy().catch(() => {})
+  }
+}
 
 const MAX_PAGES = 400
 const MAX_CHARS = 600000

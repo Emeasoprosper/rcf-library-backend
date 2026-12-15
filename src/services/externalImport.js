@@ -1,3 +1,4 @@
+import { cleanTitle } from '../utils/titles.js'
 import crypto from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
@@ -124,7 +125,7 @@ async function runImport(item, userId, job) {
                  $11,$12,$13,$14)
        RETURNING id`,
       [
-        item.title, item.author, description, typeResult.rows[0].id,
+        cleanTitle(item.title) || item.title, item.author, description, typeResult.rows[0].id,
         stored.provider, stored.fileId, stored.fileUrl, file.originalname, buffer.length,
         userId, item.externalSource, item.identifier, item.sourceUrl, item.licence,
       ]
