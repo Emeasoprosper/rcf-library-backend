@@ -5,6 +5,7 @@ import { query } from '../db/pool.js'
 import { attachUser, requireAuth } from '../middleware/auth.js'
 import { downloadFromStorage, convertOfficeFileToPdf } from '../services/storage.js'
 import { watermarkPdf } from '../services/watermark.js'
+import { courseCodePattern, wordAlternatives } from '../utils/searchTerms.js'
 
 const router = Router()
 
@@ -26,7 +27,8 @@ function buildPrefixTsQuery(raw) {
     .map((t) => t.replace(/[&|!():*']/g, ''))
     .filter(Boolean)
   if (tokens.length === 0) return null
-  return tokens.map((t) => `${t}:*`).join(' & ')
+  // "maths" also looks for "mth" (see utils/searchTerms.js).
+  return tokens.map((t) => `(${[t, ...wordAlternatives(t)].map((w) => `${w}:*`).join(' | ')})`).join(' & ')
 }
 
 // attachUser (optional auth — doesn't reject anonymous requests, just
@@ -78,6 +80,15 @@ router.get('/', attachUser, async (req, res) => {
     orClauses.push(`r.title % $${rawIdx}`)
     orClauses.push(`r.title ILIKE '%' || $${rawIdx} || '%'`)
     orClauses.push(`r.author ILIKE '%' || $${rawIdx} || '%'`)
+
+    // A course typed in any style ("maths 102", "mth102"): those files come first.
+    const codePattern = courseCodePattern(raw)
+    if (codePattern) {
+      params.push(codePattern)
+      const isCourse = `(COALESCE(r.course_code, '') ~* $${params.length} OR r.title ~* $${params.length})`
+      orClauses.push(isCourse)
+      rankExpr = `(CASE WHEN ${isCourse} THEN 1 ELSE 0 END) + ${rankExpr}`
+    }
 
     conditions.push(`(${orClauses.join(' OR ')})`)
   }
