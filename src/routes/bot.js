@@ -71,12 +71,36 @@ router.post('/announcements/:id/posted', async (req, res) => {
   res.json({ ok: true })
 })
 
+// Only one Bro Paul should be running. If a second copy is started somewhere
+// with the same key, it can't connect and would overwrite the real one's
+// status, so while one is online the others are ignored. Where each copy
+// calls from is kept (app_settings 'bot_senders') so it can be found.
+let onlineBot = { id: null, at: 0 }
+const senders = new Map()
+let sendersSavedAt = 0
+
+function noteSender(req, id, state) {
+  senders.set(`${id}|${req.ip}`, { id, ip: req.ip, host: String(req.body.host || '').slice(0, 120), agent: String(req.get('user-agent') || '').slice(0, 80), state, at: new Date().toISOString() })
+  if (senders.size > 20) senders.delete(senders.keys().next().value)
+  if (Date.now() - sendersSavedAt < 60 * 1000) return
+  sendersSavedAt = Date.now()
+  query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('bot_senders', $1, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [JSON.stringify([...senders.values()])]
+  ).catch((err) => console.warn('Could not save bot senders:', err.message))
+}
+
 // POST /bot/status  { state, qrDataUrl?, phone? } — heartbeat + QR for the
 // superadmin page. Replies with { relink } when a superadmin asked the bot
 // to log out and show a fresh QR.
 router.post('/status', async (req, res) => {
   const { state, qrDataUrl, phone } = req.body || {}
   if (!['connecting', 'qr', 'online', 'offline'].includes(state)) return res.status(400).json({ error: 'Invalid state' })
+  const id = String(req.body.instance || 'unknown').slice(0, 60)
+  noteSender(req, id, state)
+  if (state === 'online') onlineBot = { id, at: Date.now() }
+  else if (onlineBot.id !== id && Date.now() - onlineBot.at < 75 * 1000) return res.json({ relink: false })
   const qr = state === 'qr' && typeof qrDataUrl === 'string' && qrDataUrl.startsWith('data:image/') ? qrDataUrl : null
 
   const result = await query(
