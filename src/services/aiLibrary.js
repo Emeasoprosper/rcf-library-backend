@@ -10,6 +10,12 @@
 // admin app's AI Library page can list them, and both go live straight away
 // unless the matching switch in the bot settings says otherwise.
 import crypto from 'node:crypto'
+import { execFile } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import ffprobeStatic from 'ffprobe-static'
 import { PDFDocument } from 'pdf-lib'
 import sharp from 'sharp'
 import { query } from '../db/pool.js'
@@ -820,12 +826,35 @@ async function imagesToPdf(files) {
   return Buffer.from(await pdf.save())
 }
 
+// Names phones give recordings ("AUD-20261215-WA0003", "Recording 12"): not a title.
+const PHONE_WORDS = /\b(whatsapp|audio|aud|ptt|voice|rec|recording|track|document|file|untitled|unknown|new|at|am|pm|wa\d*)\b|[\d\p{P}\p{S}_\s]+/giu
+const isNoName = (t) => t.replace(/_/g, ' ').replace(PHONE_WORDS, '').length < 2
+
+// The title and artist stored inside a sound file, when it has them.
+async function audioTags(buffer) {
+  const file = path.join(os.tmpdir(), `bot-audio-${crypto.randomUUID()}`)
+  try {
+    await fs.writeFile(file, buffer)
+    const { stdout } = await promisify(execFile)(ffprobeStatic.path, ['-v', 'quiet', '-print_format', 'json', '-show_format', file], { timeout: 20000 })
+    const tags = Object.fromEntries(Object.entries(JSON.parse(stdout).format?.tags || {}).map(([k, v]) => [k.toLowerCase(), String(v).trim()]))
+    return { title: tags.title || '', artist: tags.artist || '' }
+  } catch {
+    return { title: '', artist: '' }
+  } finally {
+    await fs.rm(file, { force: true }).catch(() => {})
+  }
+}
+
+// "Audacity (Part 1)", "AUDACITY 2" -> "audacity": the same work, any part.
+const withoutPart = (title) =>
+  String(title || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\b(part|pt|vol|volume|episode|ep|audio|sermon|message|mp3)\b|\b\d{1,2}\b/g, ' ').replace(/\s+/g, ' ').trim()
+
 // files: [{ buffer, mimetype, originalname }] (several images become one PDF).
 // Returns { status: 'published' | 'pending' | 'duplicate', resourceId, title, url, fulfilled }.
 // confirmed = the sender said it's for the library (answered Bro Paul's
 // "is this for the library?" with a course code), so an AI check that
 // couldn't run (or guessed wrong) doesn't block it; they said so in a DM.
-export async function publishBotUpload({ files, caption = '', courseCode, type, whatsappName = '', groupName = '', confirmed = false }) {
+export async function publishBotUpload({ files, caption = '', courseCode, type, whatsappName = '', groupName = '', confirmed = false, whatsappId = '', givenTitle = '' }) {
   await ensureAiTables()
   const settings = await getBotSettings()
   const images = files.filter((f) => f.mimetype?.startsWith('image/'))
@@ -839,7 +868,20 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
   const dup = await findDuplicate(sha)
   if (dup) return { status: 'duplicate', resourceId: dup.id, title: dup.title, url: `${SITE_URL}/library/${dup.id}`, fulfilled: 0 }
 
-  const check = await classifyMaterial({ files, caption: `${caption} ${files.map((x) => x.originalname || '').join(' ')}` })
+  // A sound file (sermon, audio book, recorded lecture): the AI can't judge
+  // it, so it goes by its name. One with no real name needs the sender first.
+  const isAudio = Boolean(mainFile?.mimetype?.startsWith('audio/'))
+  let audioTitle = null
+  let audioAuthor = null
+  if (isAudio) {
+    const named = (t) => (t && !isNoName(t) ? cleanTitle(t) : null)
+    const tags = await audioTags(mainFile.buffer)
+    audioTitle = named(givenTitle) || named(String(mainFile.originalname || '').replace(/\.[a-z0-9]{2,5}$/i, '')) || named(tags.title)
+    audioAuthor = tags.artist && !/^(unknown|<unknown>|various)|www\.|\.(com|org|ng)\b/i.test(tags.artist) ? tags.artist.slice(0, 120) : null
+    if (!audioTitle) return { status: 'unverified', reason: 'This audio has no title' }
+  }
+
+  const check = isAudio ? { verdict: 'material' } : await classifyMaterial({ files, caption: `${caption} ${files.map((x) => x.originalname || '').join(' ')}` })
   if (check.verdict === 'not_material' && !confirmed) return { status: 'not_material', reason: check.reason }
   const checkable = images.length > 0 || files.some((x) => x.mimetype === 'application/pdf')
   if (check.verdict === 'unknown' && checkable && !confirmed) return { status: 'unverified', reason: check.reason }
@@ -854,16 +896,16 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
   // Underscores hide a course code ("_MTH102_") from the checks below.
   const hint = `${caption} ${file.originalname || ''}`.replace(/_+/g, ' ')
   const aiType = ['past_question', 'lecture_notes', 'book'].includes(check.type) ? check.type : check.type === 'handout' ? 'lecture_notes' : null
-  let slug = type || guessType(hint) || aiType
+  let slug = isAudio ? 'audio' : type || guessType(hint) || aiType
   let code =
     normalizeCourseCode(courseCode) ||
     normalizeCourseCode((/\b([A-Za-z]{3})\s?-?(\d{3})\b/.exec(hint) || []).slice(1).join(' ')) ||
     normalizeCourseCode(check.courseCode)
-  let title = check.title || null
-  let author = null
+  let title = audioTitle || check.title || null
+  let author = audioAuthor
 
   // Let the AI read the file for a proper title / course / author.
-  try {
+  if (!isAudio) try {
     const filenameTitle = cleanTitle(file.originalname) || ''
     const suggestion = await analyzeResourceFile({
       buffer: file.buffer,
@@ -930,6 +972,16 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
       return !asked || asked === slug
     })
     fulfilled = await fulfilRequests(matching.map((r) => r.id), resource)
+  }
+
+  // Audio asked for by name ("Audacity"), any part of it. The person who sent
+  // it knows it's in, so their own request is closed without a message.
+  if (status === 'approved' && isAudio && withoutPart(resource.title).length >= 4) {
+    const open = await query(`SELECT id, title, details FROM material_requests WHERE status = 'open' AND course_code IS NULL`)
+    const matching = open.rows.filter((r) => [undefined, null, 'audio'].includes(r.details?.type) && withoutPart(r.title) === withoutPart(resource.title))
+    const own = matching.filter((r) => whatsappId && r.details?.whatsappId === whatsappId).map((r) => r.id)
+    if (own.length) await query(`UPDATE material_requests SET status = 'fulfilled', resolved_at = now(), fulfilled_resource_id = $2 WHERE id = ANY($1::uuid[])`, [own, resource.id])
+    fulfilled += await fulfilRequests(matching.map((r) => r.id).filter((id) => !own.includes(id)), resource)
   }
 
   await notifyAdmins({

@@ -297,7 +297,7 @@ router.post('/requests', async (req, res) => {
 // POST /bot/uploads  multipart: files[] (+ caption, courseCode, type,
 // whatsappId, whatsappName, groupJid). Files someone sent Bro Paul for the
 // library: several photos become one PDF. Returns where it landed.
-const botUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 60 * 1024 * 1024, files: 20 } })
+const botUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024, files: 20 } })
 router.post('/uploads', botUpload.array('files', 20), async (req, res) => {
   const settings = await getBotSettings()
   if (!settings.autoUploadMaterials) return res.status(403).json({ error: 'Uploads from WhatsApp are switched off' })
@@ -311,6 +311,8 @@ router.post('/uploads', botUpload.array('files', 20), async (req, res) => {
     courseCode: req.body.courseCode || null,
     type: ['lecture_notes', 'past_question', 'book'].includes(req.body.type) ? req.body.type : null,
     whatsappName: String(req.body.whatsappName || '').slice(0, 80),
+    whatsappId: String(req.body.whatsappId || '').slice(0, 100),
+    givenTitle: String(req.body.title || '').slice(0, 200),
     groupName,
     confirmed: req.body.confirmed === 'true' || req.body.confirmed === true,
   })
