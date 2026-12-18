@@ -83,11 +83,12 @@ async function runOnce() {
 
 export function startBirthdayEmailLoop() {
   startPushLoops() // birthday + new-resource pushes run even when email is off
-  if (!mailerConfigured()) {
-    console.log('Birthday emails are off. Set BREVO_API_KEY and MAIL_FROM_EMAIL to turn them on.')
-    return
+  // Email can be switched on later (Gmail connected while running), so the
+  // loop always runs and simply skips while email is off.
+  const tick = () => {
+    if (!mailerConfigured()) return
+    runOnce().catch((err) => console.error('Birthday email run failed:', err.message))
   }
-  const tick = () => runOnce().catch((err) => console.error('Birthday email run failed:', err.message))
   setTimeout(tick, 60 * 1000).unref?.()
   setInterval(tick, CHECK_EVERY_MS).unref?.()
 }

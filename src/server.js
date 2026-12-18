@@ -32,6 +32,9 @@ import announcementMusicRoutes from './routes/announcementMusic.js'
 import readingSpaceRoutes from './routes/readingSpace.js'
 import studyToolsRoutes from './routes/studyTools.js'
 import { startBirthdayEmailLoop } from './services/birthdayEmails.js'
+import { loadGmailConnection } from './services/mailer.js'
+import { startMemberReach, checkUnsubscribe } from './services/memberReach.js'
+import { query as dbQuery } from './db/pool.js'
 import { startAiLibrary } from './services/aiLibrary.js'
 import { startFingerprintBackfill } from './services/duplicates.js'
 import shareLandingRoutes from './routes/shareLanding.js'
@@ -122,6 +125,20 @@ app.use(
   })
 )
 app.use(cookieParser())
+
+// The library has lived on more than one Render address (see HOSTING-NOTES.md
+// in the project folder), and full links to covers were saved in the
+// database. Any of our old addresses in an answer is swapped for this
+// server's own address, so moving needs no change to the saved data.
+const OUR_OLD_ADDRESSES = /https:\/\/rcf-library-backend(?:-[a-z0-9]+)?\.onrender\.com(?=\/api\/)/g
+const OUR_ADDRESS = (process.env.PUBLIC_API_BASE_URL || '').replace(/\/$/, '')
+if (OUR_ADDRESS) {
+  app.use((req, res, next) => {
+    const send = res.send.bind(res)
+    res.send = (body) => send(typeof body === 'string' ? body.replace(OUR_OLD_ADDRESSES, OUR_ADDRESS) : body)
+    next()
+  })
+}
 app.use(express.json({ limit: '2mb' }))
 app.use(express.urlencoded({ extended: true }))
 
@@ -178,6 +195,8 @@ app.use('/api/auth/google', strictLimiter)
 app.use('/api/auth/login', strictLimiter)
 app.use('/api/auth/signup', strictLimiter)
 app.use('/api/auth/handoff', strictLimiter)
+app.use('/api/auth/forgot', strictLimiter)
+app.use('/api/auth/reset', strictLimiter)
 app.use('/api/uploads', strictLimiter)
 
 // Loose limiter on the public unfurl page — enough headroom for real
@@ -192,6 +211,16 @@ app.use('/', sitemapRoutes)
 app.use('/s', shareTokenRoutes)
 app.use('/library', shareLandingRoutes)
 app.use('/collections', collectionLandingRoutes)
+
+// One-tap "stop these emails" link from the weekly email (no sign-in needed).
+app.get('/api/members/unsubscribe', async (req, res) => {
+  const { u, what, sig } = req.query
+  if (!['email', 'whatsapp'].includes(what) || !/^[0-9a-f-]{36}$/i.test(String(u)) || !checkUnsubscribe(u, what, sig)) {
+    return res.status(400).send('This link is not valid.')
+  }
+  await dbQuery(`UPDATE users SET push_prefs = coalesce(push_prefs, '{}'::jsonb) || jsonb_build_object($2::text, false) WHERE id = $1`, [u, what])
+  res.send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:Arial,sans-serif;text-align:center;padding:48px 16px;background:#0f0f10;color:#fff"><h2>Done 👍</h2><p>You won't get these ${what === 'email' ? 'emails' : 'WhatsApp messages'} any more.</p><p style="color:#aaa">Changed your mind? Turn them back on in the app: Settings, then Notifications.</p></body>`)
+})
 
 app.use('/api/auth', authRoutes)
 app.use('/api/resources', resourcesRoutes)
@@ -241,7 +270,9 @@ app.listen(PORT, () => {
   // Starts the 20-min external news refresh loop. Fetches once on boot,
   // then on a timer — never per-request, so this stays flat at 1M users.
   startNewsRefreshLoop()
+  loadGmailConnection() // email through the library Gmail, if connected
   startBirthdayEmailLoop()
+  startMemberReach() // weekly round-up, we-miss-you reminders
   // Picks up AI lecture-note jobs left unfinished by a restart.
   startAiLibrary()
   startFingerprintBackfill() // older books get a fingerprint, so re-uploads of them are caught

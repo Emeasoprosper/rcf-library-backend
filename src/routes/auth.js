@@ -7,6 +7,8 @@ import { query } from '../db/pool.js'
 import { verifyGoogleIdToken, getDriveConsentUrl, exchangeCodeForDriveToken } from '../config/googleOAuth.js'
 import { attachUser, requireAuth } from '../middleware/auth.js'
 import { ADMIN_EMAILS } from '../config/admins.js'
+import { sendResetCode, useResetCode } from '../services/memberReach.js'
+import { gmailConsentUrl, saveGmailConnection } from '../services/mailer.js'
 
 const router = Router()
 
@@ -145,6 +147,37 @@ router.post('/login', async (req, res) => {
   res.json({ user: publicUser(user) })
 })
 
+// POST /forgot { email } — sends a 6-digit code by email and/or WhatsApp.
+router.post('/forgot', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase()
+  if (!email) return res.status(400).json({ error: 'Please enter your email.' })
+  const result = await query('SELECT id, name, email, password_hash, whatsapp_number, is_suspended FROM users WHERE email = $1', [email])
+  const user = result.rows[0]
+  if (!user) return res.status(404).json({ error: 'No account uses that email. Check it, or create a new account.' })
+  if (!user.password_hash) return res.status(400).json({ error: 'This account signs in with Google, so there is no password to reset. Use "Continue with Google".' })
+  if (user.is_suspended) return res.status(403).json({ error: 'This account has been suspended.' })
+  const out = await sendResetCode(user)
+  if (out.error) return res.status(429).json({ error: out.error })
+  res.json({ ok: true, sentTo: out.sent })
+})
+
+// POST /reset { email, code, password } — sets the new password and signs in.
+router.post('/reset', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase()
+  const password = String(req.body?.password || '')
+  if (password.length < 8) return res.status(400).json({ error: 'Your new password must be at least 8 characters.' })
+  const result = await query('SELECT * FROM users WHERE email = $1', [email])
+  const user = result.rows[0]
+  if (!user || !user.password_hash) return res.status(400).json({ error: 'That code has expired. Ask for a new one.' })
+  const ok = await useResetCode(user.id, req.body?.code)
+  if (ok !== true) return res.status(400).json({ error: ok })
+  const hash = await bcrypt.hash(password, BCRYPT_ROUNDS)
+  await query('UPDATE users SET password_hash = $1, last_login_at = now() WHERE id = $2', [hash, user.id])
+  await query('DELETE FROM sessions WHERE user_id = $1', [user.id]) // signs out every other device
+  await issueSession(res, user, req)
+  res.json({ user: publicUser(user) })
+})
+
 router.post('/google', async (req, res) => {
   const { idToken } = req.body
   if (!idToken) return res.status(400).json({ error: 'idToken is required' })
@@ -187,7 +220,25 @@ router.get('/google/connect-drive', (req, res) => {
   res.redirect(getDriveConsentUrl())
 })
 
+// Open in a browser and sign in with the library's Gmail: after "Allow",
+// the site can send emails as that Gmail (see services/mailer.js).
+router.get('/google/connect-gmail', (req, res) => {
+  res.redirect(gmailConsentUrl())
+})
+
 router.get('/google/callback', async (req, res) => {
+  if (req.query.state === 'gmail') {
+    const page = (title, body) => `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:Arial,sans-serif;text-align:center;padding:48px 16px;background:#0f0f10;color:#fff"><h2>${title}</h2><p style="color:#ccc">${body}</p></body>`
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+    try {
+      if (req.query.error) throw new Error('You did not allow it, so nothing changed.')
+      const email = await saveGmailConnection(req.query.code)
+      return res.send(page('Email is on ✅', `The library will now send emails from ${esc(email)}. You can close this tab.`))
+    } catch (err) {
+      console.error('Gmail connect failed:', err.message)
+      return res.status(400).send(page('Email was not connected', esc(err.message)))
+    }
+  }
   try {
     const email = await exchangeCodeForDriveToken(req.query.code)
     res.send(`Drive connected successfully as ${email || '(unknown)'}. You can close this tab.`)

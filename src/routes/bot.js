@@ -354,8 +354,22 @@ router.get('/outbox', async (req, res) => {
     `SELECT id, group_jid, text, kind FROM whatsapp_bot_outbox
      WHERE status = 'pending'
        AND (kind IS DISTINCT FROM 'request_ready' OR payload->>'composed' = 'true')
+       AND coalesce(kind, '') NOT LIKE 'member\\_%'
      ORDER BY created_at ASC LIMIT 10`
   )
+  // Weekly round-ups and we-miss-you DMs to members go out slowly, so
+  // WhatsApp never sees a burst: one at a time, at least 2 minutes apart,
+  // only 8am to 8pm Lagos time.
+  const lagosHour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', hour: '2-digit', hourCycle: 'h23' }).format(new Date()))
+  if (lagosHour >= 8 && lagosHour < 20) {
+    const member = await query(
+      `SELECT id, group_jid, text, kind FROM whatsapp_bot_outbox
+       WHERE status = 'pending' AND kind LIKE 'member\\_%'
+         AND NOT EXISTS (SELECT 1 FROM whatsapp_bot_outbox o WHERE o.kind LIKE 'member\\_%' AND o.sent_at > now() - interval '2 minutes')
+       ORDER BY created_at ASC LIMIT 1`
+    )
+    result.rows.push(...member.rows)
+  }
   res.json({ items: result.rows })
 })
 
