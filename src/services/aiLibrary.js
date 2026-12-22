@@ -426,7 +426,7 @@ async function finishNotes(job, notes) {
     resourceId: resource.id,
     thumbnailUrl: resource.thumbnail_url || null,
     body: `${notes.chapters.length} weeks, ${Math.round(pdf.length / 1024)} KB.${published ? ' Live in the library.' : ' Waiting for your review.'}${fulfilled ? ` Sent to ${fulfilled} ${fulfilled === 1 ? 'person' : 'people'} who asked.` : ''}`,
-    url: '/admin/ai-library',
+    url: published ? `/library/${resource.id}` : '/admin/ai-library',
   })
   return resource
 }
@@ -990,7 +990,8 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
     resourceId: resource.id,
     thumbnailUrl: resource.thumbnail_url || null,
     body: `Sent on WhatsApp by ${whatsappName || 'a member'}${groupName ? ` in ${groupName}` : ''}.${status === 'approved' ? ' Live in the library.' : ' Waiting for your review.'}${fulfilled ? ` Fulfilled ${fulfilled} request${fulfilled === 1 ? '' : 's'}.` : ''}`,
-    url: '/admin/ai-library',
+    // Live: tapping opens the book's preview. Waiting: the review page.
+    url: status === 'approved' ? `/library/${resource.id}` : '/admin/ai-library',
   }).catch(() => {})
 
   return { status: status === 'approved' ? 'published' : 'pending', resourceId: resource.id, title: resource.title, url: `${SITE_URL}/library/${resource.id}`, fulfilled }

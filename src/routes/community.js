@@ -21,7 +21,7 @@ router.get('/notifications', attachUser, requireAuth, async (req, res) => {
     // The linked book's current cover wins over the copy saved with the
     // notification (covers are made after upload, and hosts can change).
     `SELECT n.id, n.type, n.title, n.body, n.link_to, COALESCE(r.thumbnail_url, n.thumbnail_url) AS thumbnail_url,
-            n.resource_id, n.is_read, n.created_at
+            n.resource_id, r.status AS resource_status, n.is_read, n.created_at
      FROM notifications n
      LEFT JOIN resources r ON r.id = n.resource_id
      WHERE n.user_id = $1
