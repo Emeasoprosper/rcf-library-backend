@@ -40,7 +40,7 @@ import {
   revisionPrompt,
 } from './noteGenerator.js'
 import { renderNotesPdf } from './notesPdf.js'
-import { fingerprint, fingerprintAll, findDuplicate } from './duplicates.js'
+import { fingerprint, fingerprintAll, findDuplicate, contentSignature, findSameContent, saveSignature } from './duplicates.js'
 import { isWhatsappRequest, queueReadyDm, SITE_URL } from './whatsappRequests.js'
 import { sendPushToUser } from '../routes/community.js'
 
@@ -865,7 +865,9 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
   // since the PDF made from them is different every time.
   const mainFile = allImages ? null : files.find((x) => !x.mimetype?.startsWith('image/')) || files[0]
   const sha = allImages ? fingerprintAll(images.map((x) => x.buffer)) : fingerprint(mainFile.buffer)
-  const dup = await findDuplicate(sha)
+  // Also the same book in a different file: renamed, re-saved, compressed.
+  const textSig = mainFile ? await contentSignature(mainFile.buffer, mainFile.mimetype).catch(() => null) : null
+  const dup = (await findDuplicate(sha)) || (await findSameContent(textSig).catch(() => null))
   if (dup) return { status: 'duplicate', resourceId: dup.id, title: dup.title, url: `${SITE_URL}/library/${dup.id}`, fulfilled: 0 }
 
   // A sound file (sermon, audio book, recorded lecture): the AI can't judge
@@ -952,6 +954,7 @@ export async function publishBotUpload({ files, caption = '', courseCode, type, 
     ]
   )
   const resource = inserted.rows[0]
+  await saveSignature(resource.id, textSig).catch(() => {})
   try {
     queuePreviewGeneration(resource.id, stored, file.mimetype, file.buffer, null)
   } catch (err) {

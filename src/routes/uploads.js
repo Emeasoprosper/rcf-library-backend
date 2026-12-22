@@ -12,7 +12,7 @@ import { findOrCreateAuthor } from '../services/authorLookup.js'
 import { uniqueTitle } from '../services/aiLibrary.js'
 import { cleanTitle } from '../utils/titles.js'
 import { pdfOwnTitle } from '../services/textExtraction.js'
-import { fingerprint, findDuplicate } from '../services/duplicates.js'
+import { fingerprint, findDuplicate, contentSignature, findSameContent, saveSignature } from '../services/duplicates.js'
 import { SITE_URL } from '../services/whatsappRequests.js'
 
 // The answer when the very same file is already in the library.
@@ -159,7 +159,9 @@ router.post(
     const { resourceTypeSlug } = req.body
 
     // Already in the library? Say so straight away, before any AI work.
-    const dupe = await findDuplicate(fingerprint(uploadedFile.buffer))
+    // Same file, or the same book in a different file (renamed, re-saved).
+    const dupe = (await findDuplicate(fingerprint(uploadedFile.buffer))) ||
+      (await findSameContent(await contentSignature(uploadedFile.buffer, uploadedFile.mimetype).catch(() => null)).catch(() => null))
     if (dupe) return res.json({ suggestion: null, detected: null, duplicate: duplicateInfo(dupe) })
 
     const categoriesResult = await query('SELECT name FROM categories ORDER BY name ASC')
@@ -211,7 +213,8 @@ router.post(
 
     // Never two copies of the same file (the analyze step already warned them).
     const sha = fingerprint(uploadedFile.buffer)
-    const dupe = await findDuplicate(sha)
+    const textSig = await contentSignature(uploadedFile.buffer, uploadedFile.mimetype).catch(() => null)
+    const dupe = (await findDuplicate(sha)) || (await findSameContent(textSig).catch(() => null))
     if (dupe) {
       const info = duplicateInfo(dupe)
       return res.status(409).json({ error: info.message, duplicate: info })
@@ -315,6 +318,7 @@ router.post(
     )
 
     const resourceId = inserted.rows[0].id
+    await saveSignature(resourceId, textSig).catch(() => {})
 
     for (const catId of categoryIds) {
       await query(

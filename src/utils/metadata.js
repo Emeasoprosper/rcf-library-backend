@@ -1,11 +1,5 @@
 import sharp from 'sharp'
-import { createRequire } from 'node:module'
-
-// pdf-parse is a CommonJS package whose export doesn't reliably map to
-// ESM's `default` import under Node — createRequire loads it the
-// CommonJS way instead, which sidesteps that interop error entirely.
-const require = createRequire(import.meta.url)
-const pdfParse = require('pdf-parse')
+import { readPdf } from './pdfText.js'
 
 // Cheap, synchronous metadata that's fine to compute during the upload
 // request itself. Anything requiring page-rendering or external binaries
@@ -34,8 +28,7 @@ export async function extractBasicMetadata(file) {
   if (file.mimetype === 'application/pdf') {
     const fromFilename = parseAuthorFromFilename(file.originalname)
     try {
-      const parsed = await pdfParse(file.buffer, { max: 1 }) // only parse page 1 — we just need the Info dict, not full text
-      const info = parsed.info || {}
+      const { info } = await readPdf(file.buffer, { maxPages: 0 }) // only the saved Title/Author, no page text
       return {
         widthPx: null,
         heightPx: null,
@@ -103,12 +96,8 @@ function simplifyRatio(w, h) {
 // spending time parsing a 300-page book in full on every upload.
 export async function extractTextContent(file) {
   if (file.mimetype === 'application/pdf') {
-    try {
-      const parsed = await pdfParse(file.buffer, { max: 8 })
-      return parsed.text || null
-    } catch {
-      return null
-    }
+    const { text } = await readPdf(file.buffer, { maxPages: 8 })
+    return text || null
   }
   // .doc/.docx/.ppt/.pptx aren't parsed for text server-side today —
   // images are handled separately (sent directly to the model), and
