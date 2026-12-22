@@ -22,7 +22,7 @@ const NUDGE_FROM_HOUR = 11
 const AWAY_DAYS = 14
 const CHECK_MS = 30 * 60 * 1000
 const EMAILS_PER_RUN = 60 // Brevo's free plan allows 300 a day
-const API_BASE = (process.env.PUBLIC_API_BASE_URL || 'https://rcf-library-backend.onrender.com').replace(/\/$/, '')
+const API_BASE = (process.env.PUBLIC_API_BASE_URL || 'https://rcf-library-backend-8zsw.onrender.com').replace(/\/$/, '')
 const OLD_ADDRESS = /https:\/\/rcf-library-backend(?:-[a-z0-9]+)?\.onrender\.com(?=\/api\/)/g
 
 let ready = null
