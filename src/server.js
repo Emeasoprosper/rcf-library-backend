@@ -32,6 +32,7 @@ import announcementMusicRoutes from './routes/announcementMusic.js'
 import readingSpaceRoutes from './routes/readingSpace.js'
 import studyToolsRoutes from './routes/studyTools.js'
 import aboutRoutes from './routes/about.js'
+import quoteRoutes from './routes/quotes.js'
 import podcastRoutes from './routes/podcasts.js'
 import { startBirthdayEmailLoop } from './services/birthdayEmails.js'
 import { loadGmailConnection } from './services/mailer.js'
@@ -241,6 +242,7 @@ app.use('/api/birthdays', birthdaysRoutes)
 app.use('/api/reading-space', readingSpaceRoutes)
 app.use('/api/study', studyToolsRoutes)
 app.use('/api/about', aboutRoutes)
+app.use('/api/quotes', quoteRoutes) // hearts on the verse / quote of the day
 app.use('/api/podcasts', podcastRoutes)
 app.use('/api/external', externalBooksRoutes)
 app.use('/api/bot', botRoutes)
