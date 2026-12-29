@@ -31,8 +31,19 @@ const PAGES_PER_REQUEST = 10
 const MAX_AI_PAGES = 150 // longer scanned books are left out (too many requests)
 const MAX_REQUEST_BYTES = 15 * 1024 * 1024 // Gemini inline limit is ~20 MB
 const MAX_ATTEMPTS = 6
-const READER_EVERY_MS = 30 * 1000
+const READER_EVERY_MS = 10 * 1000
 const QUEUE_EVERY_MS = 2 * 60 * 1000
+// Files the reader can take: approved, on Drive, and small enough for the
+// free server's memory. Kept in one place so the counts match what it does.
+const MAX_READ_BYTES = 60 * 1024 * 1024
+const READABLE = `r.status = 'approved' AND r.file_id IS NOT NULL AND r.storage_provider = 'google_drive'
+  AND COALESCE(r.file_size_bytes, 0) <= ${MAX_READ_BYTES}`
+
+// What is being read right now, for the admin "AI learning" panel. Kept in
+// memory only: it is just a live view, the real state is in the database.
+const live = { code: null, ai: null }
+// Failed files are tried again by themselves after this long.
+const RETRY_FAILED_HOURS = 6
 
 // Status names shown to admins (the database keeps its older names).
 export const STATUS_LABELS = {
@@ -140,12 +151,11 @@ async function readerRound() {
   try {
     // Never read, or the file changed since it was read.
     const r = await query(
-      `SELECT r.id, r.file_id, r.file_type, r.file_sha256,
+      `SELECT r.id, r.title, r.file_id, r.file_type, r.file_sha256,
               (t.resource_id IS NOT NULL) AS changed
        FROM resources r
        LEFT JOIN resource_text t ON t.resource_id = r.id
-       WHERE r.status = 'approved' AND r.file_id IS NOT NULL AND r.storage_provider = 'google_drive'
-         AND COALESCE(r.file_size_bytes, 0) <= 60 * 1024 * 1024 -- the free server has 512 MB of memory
+       WHERE ${READABLE}
          AND (t.resource_id IS NULL
               OR (r.file_sha256 IS NOT NULL AND t.source_sha256 IS NOT NULL AND r.file_sha256 <> t.source_sha256))
          AND NOT (r.id = ANY($1::uuid[]))
@@ -154,12 +164,37 @@ async function readerRound() {
       [[...readerSkip]]
     )
     row = r.rows[0]
-    if (row) await extractResourceText(row, { force: row.changed })
-    else await copyOldPages()
+    if (row) {
+      live.code = { id: row.id, title: row.title, startedAt: Date.now() }
+      await extractResourceText(row, { force: row.changed })
+    } else if (!(await copyOldPages())) {
+      // Nothing new left: go back to the files that failed, oldest first,
+      // each at most once every RETRY_FAILED_HOURS, so a failure never stops
+      // the rest and is always tried again later.
+      readerSkip.clear()
+      row = (await query(
+        `SELECT r.id, r.title, r.file_id, r.file_type, r.file_sha256
+         FROM resources r JOIN resource_text t ON t.resource_id = r.id
+         WHERE ${READABLE} AND t.status = 'failed'
+           AND t.updated_at < now() - make_interval(hours => $1)
+         ORDER BY t.updated_at
+         LIMIT 1`,
+        [RETRY_FAILED_HOURS]
+      )).rows[0]
+      if (row) {
+        live.code = { id: row.id, title: row.title, startedAt: Date.now(), retry: true }
+        await extractResourceText(row, { force: true })
+        // A scanned file goes back to the AI queue with a fresh count of tries.
+        await query(`UPDATE resource_text SET attempts = 0, next_try_at = NULL WHERE resource_id = $1 AND status = 'queued'`, [row.id])
+        // Failed again: still counts as a fresh wait before the next try.
+        await query(`UPDATE resource_text SET updated_at = now() WHERE resource_id = $1 AND status = 'failed'`, [row.id])
+      }
+    }
   } catch (err) {
     if (row) readerSkip.add(row.id)
     console.warn('Study reader:', err.message)
   } finally {
+    live.code = null
     readerBusy = false
   }
 }
@@ -174,7 +209,7 @@ async function copyOldPages() {
      LIMIT 1`
   )
   const old = r.rows[0]
-  if (!old) return
+  if (!old) return false
   const pages = splitPages(old.content)
   for (const p of pages) {
     await query(
@@ -182,6 +217,7 @@ async function copyOldPages() {
       [old.resource_id, Math.max(1, p.page), p.text.replace(/\u0000/g, ''), old.method || 'code']
     )
   }
+  return true
 }
 
 // ---------- 2. AI reading queue ----------
@@ -230,6 +266,7 @@ async function readWithAi(job, budget) {
   )
   if (!claimed.rows.length) return 0
   let used = 0
+  live.ai = { id: job.id, title: job.title, startedAt: Date.now(), done: 0, total: null }
   try {
     const isImage = job.file_type?.startsWith('image/')
     const isPdf = job.file_type === 'application/pdf' || OFFICE_MIME_TYPES.has(job.file_type)
@@ -258,12 +295,14 @@ async function readWithAi(job, budget) {
       return 0
     }
     const pages = []
+    if (live.ai) live.ai.total = total
     for (const chunk of chunks) {
       if (chunk.bytes.length > MAX_REQUEST_BYTES) return (await setAside(job, 'needs_review', 'The pages are too big for AI reading.'), used)
       used += 1
       await countAiUse('ocr')
       const text = await geminiRead(chunk.bytes, 'application/pdf', chunk.count)
       pages.push(...pagesFromTranscript(text, chunk.firstPage, chunk.count))
+      if (live.ai) live.ai.done = chunk.firstPage + chunk.count - 1
       await new Promise((r) => setTimeout(r, 4000)) // gentle on the free tier
     }
     const chars = pages.reduce((n, p) => n + p.text.length, 0)
@@ -294,6 +333,8 @@ async function readWithAi(job, budget) {
     }
     console.warn(`AI reading "${job.title}" failed (try ${attempts}):`, err.message)
     return used
+  } finally {
+    live.ai = null
   }
 }
 
@@ -316,7 +357,11 @@ export async function listReadingFiles(group, limit = 50) {
      LIMIT $2`,
     [statuses, limit]
   )
-  return r.rows.map((row) => ({ ...row, label: STATUS_LABELS[row.status] || row.status }))
+  return r.rows.map((row) => ({
+    ...row,
+    label: STATUS_LABELS[row.status] || row.status,
+    reason: ['failed', 'needs_review', 'unsupported'].includes(row.status) ? plainReason(row.error, row.status) : null,
+  }))
 }
 
 // Reads a file again from scratch (a scanned one goes back to the AI queue
@@ -340,24 +385,116 @@ export async function retryReading(resourceId) {
   return 'started'
 }
 
+// Why a file could not be learned, in plain words for the admin page.
+export function plainReason(error, status) {
+  const e = String(error || '')
+  if (status === 'unsupported') return 'This kind of file has no text to read (for example video or music).'
+  if (!e) return status === 'failed' ? 'Something went wrong while reading it. It will be tried again.' : ''
+  if (/too long|too big|almost no text/i.test(e)) return e
+  if (/not configured/i.test(e)) return 'The AI key is not set on the server, so scanned files cannot be read yet.'
+  if (/free limit|quota|429/i.test(e)) return 'The free AI limit for today was reached. It carries on by itself later.'
+  if (/AI did not answer.*timeout/i.test(e)) return 'The AI took too long to answer. It will be tried again.'
+  if (/AI did not answer/i.test(e)) return 'The server could not reach the AI (network). It will be tried again.'
+  if (/AI refused \((400|413)\)/i.test(e)) return 'The AI could not open this file (it may be damaged or too large).'
+  if (/AI refused/i.test(e)) return 'The AI service had a problem. It will be tried again.'
+  if (/password|encrypt/i.test(e)) return 'The file is locked with a password.'
+  if (/invalid pdf|bad xref|corrupt|unexpected end|no pdf header|invalid.*structure/i.test(e)) return 'The file looks damaged, so it cannot be opened.'
+  if (/not found|404|deleted/i.test(e)) return 'The file is missing from Google Drive (it may have been deleted or moved).'
+  if (/403|permission|forbidden|access/i.test(e)) return 'The server is not allowed to open this file on Google Drive.'
+  if (/timeout|timed out|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|socket|network|fetch failed/i.test(e)) return 'Downloading the file failed (network between the server and Google Drive). It will be tried again.'
+  if (/convert|libreoffice|soffice/i.test(e)) return 'This Word or PowerPoint file could not be turned into pages.'
+  if (/memory|heap/i.test(e)) return 'The file is too heavy for the free server to open.'
+  if (/received undefined|empty file|zero bytes/i.test(e)) return 'The file came back empty from Google Drive. It will be tried again.'
+  return `The file could not be opened. It will be tried again. (Details: ${e.slice(0, 140)}${e.length > 140 ? '…' : ''})`
+}
+
 // ---------- status for the admin page ----------
 export async function readingQueueStatus() {
-  const counts = await query(`SELECT status, COUNT(*)::int AS n FROM resource_text GROUP BY status`)
+  const counts = await query(
+    `SELECT t.status, COUNT(*)::int AS n, COALESCE(SUM(t.page_count), 0)::int AS pages
+     FROM resource_text t JOIN resources r ON r.id = t.resource_id
+     WHERE r.status = 'approved' GROUP BY t.status`
+  )
+  // Only files the reader can actually take count as "not read yet"; the
+  // others are shown apart, so the total can really reach 100%.
   const unread = await query(
-    `SELECT COUNT(*)::int AS n FROM resources r
+    `SELECT COUNT(*) FILTER (WHERE ${READABLE})::int AS readable,
+            COUNT(*) FILTER (WHERE r.storage_provider = 'google_drive' AND COALESCE(r.file_size_bytes, 0) > ${MAX_READ_BYTES})::int AS too_big,
+            COUNT(*) FILTER (WHERE COALESCE(r.storage_provider, '') <> 'google_drive')::int AS not_on_drive
+     FROM resources r
      WHERE r.status = 'approved' AND r.file_id IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM resource_text t WHERE t.resource_id = r.id)`
   )
   const byStatus = Object.fromEntries(counts.rows.map((r) => [r.status, r.n]))
+  const pagesBy = Object.fromEntries(counts.rows.map((r) => [r.status, r.pages]))
   const paused = await aiPausedUntil()
+  const u = unread.rows[0]
+
+  // Today (Lagos time) and the latest activity.
+  const today = await query(
+    `SELECT COUNT(*)::int AS files, COALESCE(SUM(t.page_count), 0)::int AS pages,
+            COUNT(*) FILTER (WHERE t.method = 'ai')::int AS by_ai
+     FROM resource_text t
+     WHERE t.status = 'ready' AND t.updated_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos')`
+  )
+  const recent = await query(
+    `SELECT t.resource_id AS id, r.title, t.status, t.method, t.page_count, t.error, t.updated_at
+     FROM resource_text t JOIN resources r ON r.id = t.resource_id
+     WHERE r.status = 'approved'
+     ORDER BY t.updated_at DESC LIMIT 12`
+  )
+  const problems = await query(
+    `SELECT t.resource_id AS id, r.title, t.status, t.error, t.attempts, t.updated_at, t.next_try_at
+     FROM resource_text t JOIN resources r ON r.id = t.resource_id
+     WHERE r.status = 'approved' AND t.status IN ('failed', 'needs_review', 'unsupported')
+     ORDER BY (t.status = 'failed') DESC, t.updated_at DESC LIMIT 30`
+  )
+  const aiPagesLeft = await query(
+    `SELECT COALESCE(SUM(COALESCE(t.page_count, 1)), 0)::int AS pages
+     FROM resource_text t JOIN resources r ON r.id = t.resource_id
+     WHERE r.status = 'approved' AND t.status IN ('queued', 'needs_ocr', 'reading')`
+  )
+  const retryAt = (row) =>
+    row.status === 'failed' ? new Date(new Date(row.updated_at).getTime() + RETRY_FAILED_HOURS * 3600 * 1000).toISOString() : row.next_try_at
+
+  const learned = byStatus.ready || 0
+  const waitingCode = u.readable
+  const waitingAi = (byStatus.queued || 0) + (byStatus.needs_ocr || 0) + (byStatus.reading || 0)
+  const notLearned = (byStatus.failed || 0) + (byStatus.needs_review || 0) + (byStatus.unsupported || 0)
+  const total = learned + waitingCode + waitingAi + notLearned + u.too_big + u.not_on_drive
+  const learning = {
+    total,
+    learned,
+    percent: total ? Math.floor((learned / total) * 1000) / 10 : 100,
+    pagesLearned: pagesBy.ready || 0,
+    waitingCode,
+    waitingAi,
+    aiPagesLeft: aiPagesLeft.rows[0].pages,
+    skipped: { tooBig: u.too_big, notOnDrive: u.not_on_drive },
+    today: today.rows[0],
+    now: {
+      code: live.code && { ...live.code, seconds: Math.round((Date.now() - live.code.startedAt) / 1000) },
+      ai: live.ai && { ...live.ai, seconds: Math.round((Date.now() - live.ai.startedAt) / 1000) },
+    },
+    // Rough: about one file every READER_EVERY_MS for normal files; scanned
+    // ones at 10 pages per AI request within the daily limit.
+    etaCodeMinutes: Math.ceil((waitingCode * (READER_EVERY_MS + 5000)) / 60000),
+    aiRequestsLeft: Math.ceil(aiPagesLeft.rows[0].pages / PAGES_PER_REQUEST),
+    readerEverySeconds: READER_EVERY_MS / 1000,
+    retryFailedHours: RETRY_FAILED_HOURS,
+    recent: recent.rows.map((row) => ({ ...row, label: STATUS_LABELS[row.status] || row.status, reason: ['failed', 'needs_review', 'unsupported'].includes(row.status) ? plainReason(row.error, row.status) : null })),
+    problems: problems.rows.map((row) => ({ id: row.id, title: row.title, status: row.status, label: STATUS_LABELS[row.status] || row.status, reason: plainReason(row.error, row.status), attempts: row.attempts, updated_at: row.updated_at, retryAt: retryAt(row) })),
+  }
+
   const out = {
+    learning,
     ready: byStatus.ready || 0,
     queued: (byStatus.queued || 0) + (byStatus.needs_ocr || 0),
     reading: byStatus.reading || 0,
     failed: byStatus.failed || 0,
     needsReview: byStatus.needs_review || 0,
     unsupported: byStatus.unsupported || 0,
-    notReadYet: unread.rows[0].n,
+    notReadYet: waitingCode,
     aiUsedToday: await readingUsedToday(),
     dailyLimit: await readingDailyLimit(),
     pausedUntil: paused ? new Date(paused).toISOString() : null,

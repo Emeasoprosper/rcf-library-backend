@@ -35,6 +35,17 @@ export async function podcastTablesReady() {
   return Boolean(ready)
 }
 
+// Starter shows already added keep the old note wording: swap it for the new
+// one, only where an admin hasn't changed the note. Safe to run every start.
+export async function syncStarterNotes() {
+  if (!(await podcastTablesReady())) return
+  const { STARTER_PODCASTS } = await import('../data/starterPodcasts.js')
+  for (const s of STARTER_PODCASTS) {
+    if (!s.oldNote) continue
+    await query(`UPDATE podcast_shows SET admin_note = $1 WHERE rss_url = $2 AND admin_note = $3`, [s.adminNote, s.feedUrl, s.oldNote])
+  }
+}
+
 // ---------- https only ----------
 // https audio: fine. http audio: try the same address over https (tested once
 // per host); if that answers with audio, use it, otherwise the episode is
@@ -297,6 +308,71 @@ export function refreshIfStale(show) {
   if (Date.now() - last < wait) return false
   refreshShow(show.id).catch((err) => console.warn(`Podcast refresh "${show.title}":`, err.message))
   return true
+}
+
+// ---------- Spotify link -> the same show with a public feed ----------
+// Spotify doesn't give out podcast feeds, so a Spotify show can't be played
+// here directly. Most shows are also on Apple Podcasts with a public RSS
+// feed: we read the show's name and host from its public Spotify page and
+// look for that show on iTunes. verdict: 'found' (the same show, ready to
+// add), 'maybe' (similar names only, check by hand) or 'spotify_only'.
+const SPOTIFY_SHOW = /^(?:https?:\/\/)?open\.spotify\.com\/(?:intl-[a-z-]+\/)?(show|episode)\/([A-Za-z0-9]{22})/i
+const SPOTIFY_URI = /^spotify:(show|episode):([A-Za-z0-9]{22})$/i
+
+export function isSpotifyLink(text) {
+  const t = String(text || '').trim()
+  return SPOTIFY_SHOW.test(t) || SPOTIFY_URI.test(t)
+}
+
+const htmlDecode = (s) =>
+  s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+const meta = (html, prop) => {
+  const m = html.match(new RegExp(`<meta[^>]+property="${prop}"[^>]+content="([^"]*)"`, 'i'))
+  return m ? htmlDecode(m[1]).trim() : ''
+}
+const simple = (s) =>
+  String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/\b(the|podcast|official|show)\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim()
+
+export async function spotifyLookup(link) {
+  const t = String(link || '').trim()
+  const m = t.match(SPOTIFY_SHOW) || t.match(SPOTIFY_URI)
+  if (!m) throw httpError(400, 'That is not a Spotify show link. It should look like https://open.spotify.com/show/…')
+  if (m[1].toLowerCase() === 'episode') {
+    throw httpError(400, 'That is a link to one episode. On Spotify, open the show itself, tap Share, copy the link and paste that here.')
+  }
+  const url = `https://open.spotify.com/show/${m[2]}`
+  const page = await safeFetch(url, { maxBytes: 300 * 1024, truncate: true, timeoutMs: 12000, headers: { Accept: 'text/html' } })
+  if (page.status === 404 || page.status === 403) throw httpError(404, 'Spotify says this show does not exist. Check the link.')
+  if (page.status !== 200) throw new SafeFetchError('Spotify is not answering right now. Try again in a minute.')
+  const html = page.buffer.toString('utf8')
+  const title = meta(html, 'og:title')
+  if (!title) throw new SafeFetchError('Could not read the show name from Spotify. Try searching for it by name instead.')
+  // "Podcast · Host name · description"
+  const parts = meta(html, 'og:description').split(' · ')
+  const host = parts[0] === 'Podcast' && parts[1] ? parts[1] : ''
+  const spotify = { url, title, host, artworkUrl: meta(html, 'og:image') || null }
+
+  const seen = new Set()
+  const found = []
+  for (const term of [title, host ? `${title} ${host}` : null].filter(Boolean)) {
+    for (const item of await searchItunes(term)) {
+      if (seen.has(item.itunesId)) continue
+      seen.add(item.itunesId)
+      found.push(item)
+    }
+  }
+  const want = simple(title)
+  const wantHost = simple(host)
+  const scored = found.map((i) => {
+    const name = simple(i.title)
+    const sameName = name === want || (want.length > 5 && (name.includes(want) || want.includes(name)))
+    const sameHost = Boolean(wantHost) && simple(i.owner).includes(wantHost.split(' ')[0])
+    return { ...i, match: sameName && (sameHost || !wantHost) ? 'same' : sameName || sameHost ? 'maybe' : null }
+  }).filter((i) => i.match)
+  scored.sort((a, b) => (a.match === 'same' ? 0 : 1) - (b.match === 'same' ? 0 : 1))
+  const verdict = scored.some((i) => i.match === 'same') ? 'found' : scored.length ? 'maybe' : 'spotify_only'
+  return { spotify, verdict, items: scored.slice(0, 6) }
 }
 
 // ---------- Apple iTunes search (free, no key) ----------

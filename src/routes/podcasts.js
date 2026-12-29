@@ -10,7 +10,7 @@ import { attachUser, requireAuth, requireRole } from '../middleware/auth.js'
 import { deleteFromStorage, downloadFromStorage, uploadToStorage } from '../services/storage.js'
 import {
   addUploadEpisode, CATEGORIES, createRssShow, createUploadShow, podcastTablesReady, previewFeed, refreshIfStale,
-  refreshShow, searchItunes, updateCounts,
+  refreshShow, searchItunes, spotifyLookup, updateCounts,
 } from '../services/podcasts.js'
 import { plainText } from '../services/podcastFeed.js'
 import { STARTER_PODCASTS } from '../data/starterPodcasts.js'
@@ -211,6 +211,12 @@ router.put('/episodes/:id/progress', async (req, res) => {
 // GET /api/podcasts/admin/search?term=adeboye — Apple iTunes Search (free).
 router.get('/admin/search', adminOnly, lookupLimiter, async (req, res) => {
   res.json({ items: await searchItunes(req.query.term) })
+})
+
+// GET /api/podcasts/admin/spotify?url=https://open.spotify.com/show/… —
+// finds the same show with a public feed, or says it's Spotify-only.
+router.get('/admin/spotify', adminOnly, lookupLimiter, async (req, res) => {
+  res.json(await spotifyLookup(req.query.url))
 })
 
 // POST /api/podcasts/admin/preview { url } — reads the feed, saves nothing.
