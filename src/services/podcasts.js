@@ -377,10 +377,15 @@ export async function spotifyLookup(link) {
 
 // ---------- Apple iTunes search (free, no key) ----------
 export async function searchItunes(term) {
-  const q = String(term || '').trim().slice(0, 100)
-  if (q.length < 2) return []
+  const raw = String(term || '').trim()
+  // An Apple Podcasts link (podcasts.apple.com/…/id1028908750): that one show.
+  const appleId = /podcasts\.apple\.com\/.*\bid(\d{5,12})/i.exec(raw)?.[1]
+  const q = raw.slice(0, 100)
+  if (!appleId && q.length < 2) return []
   const res = await safeFetch(
-    `https://itunes.apple.com/search?media=podcast&entity=podcast&limit=20&term=${encodeURIComponent(q)}`,
+    appleId
+      ? `https://itunes.apple.com/lookup?entity=podcast&id=${appleId}`
+      : `https://itunes.apple.com/search?media=podcast&entity=podcast&limit=20&term=${encodeURIComponent(q)}`,
     { maxBytes: 2 * 1024 * 1024, timeoutMs: 12000 }
   )
   if (res.status !== 200) throw new SafeFetchError('The iTunes search is not answering right now.')
