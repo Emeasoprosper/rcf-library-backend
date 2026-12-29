@@ -12,7 +12,51 @@ import { pool, query } from '../db/pool.js'
 import { fetchFeed, plainText } from './podcastFeed.js'
 import { probeAudio, safeFetch, SafeFetchError, checkUrl } from './safeFetch.js'
 
-export const CATEGORIES = ['academics', 'tutorials', 'sermons']
+// The three we started with. Used until sql/2026-12-30_podcast_categories.sql
+// has been run; after that the list lives in podcast_categories and admins
+// can add their own.
+export const DEFAULT_CATEGORIES = [
+  { id: 'academics', label: 'Academics', icon: 'school', sort_order: 10 },
+  { id: 'tutorials', label: 'Tutorials', icon: 'lightbulb', sort_order: 20 },
+  { id: 'sermons', label: 'Sermons', icon: 'church', sort_order: 30 },
+]
+export const CATEGORIES = DEFAULT_CATEGORIES.map((c) => c.id) // kept for older imports
+
+let catCache = null
+let catCacheAt = 0
+export function forgetCategories() { catCache = null }
+
+export async function categoriesTableReady() {
+  const r = await query(`SELECT to_regclass('public.podcast_categories') IS NOT NULL AS ok`)
+  return r.rows[0].ok
+}
+
+// [{ id, label, icon, sort_order }], cached for a minute.
+export async function listCategories() {
+  if (catCache && Date.now() - catCacheAt < 60 * 1000) return catCache
+  let rows = DEFAULT_CATEGORIES
+  try {
+    if (await categoriesTableReady()) {
+      const r = await query(`SELECT id, label, icon, sort_order FROM podcast_categories ORDER BY sort_order, label`)
+      rows = r.rows
+    }
+  } catch {
+    rows = DEFAULT_CATEGORIES
+  }
+  catCache = rows
+  catCacheAt = Date.now()
+  return rows
+}
+
+export async function isCategory(id) {
+  if (!id) return false
+  return (await listCategories()).some((c) => c.id === id)
+}
+
+export async function assertCategory(id) {
+  if (!(await isCategory(id))) throw httpError(400, 'Choose a category')
+}
+
 const STALE_MS = 6 * 60 * 60 * 1000
 const RETRY_FAILED_MS = 30 * 60 * 1000
 const MAX_HTTP_HOSTS_TO_TEST = 5
@@ -155,7 +199,7 @@ export async function updateCounts(db, showId) {
 
 // ---------- adding shows ----------
 export async function createRssShow({ url, category, status = 'pending', addedBy, itunesId = null, adminNote = '' }) {
-  if (!CATEGORIES.includes(category)) throw httpError(400, 'Choose Academics, Tutorials or Sermons')
+  await assertCategory(category)
   const rssUrl = checkUrl(url).toString()
   const dupe = await query(
     `SELECT id, title FROM podcast_shows WHERE rss_url = $1 OR rss_url = $2 OR ($3::bigint IS NOT NULL AND itunes_id = $3::bigint)`,
@@ -197,7 +241,7 @@ export async function createRssShow({ url, category, status = 'pending', addedBy
 }
 
 export async function createUploadShow({ title, description = '', ownerName = '', category, addedBy }) {
-  if (!CATEGORIES.includes(category)) throw httpError(400, 'Choose Academics, Tutorials or Sermons')
+  await assertCategory(category)
   const cleanTitle = String(title || '').trim().slice(0, 200)
   if (!cleanTitle) throw httpError(400, 'Give the show a title')
   const desc = String(description || '').trim().slice(0, 5000)

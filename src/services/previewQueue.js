@@ -48,12 +48,28 @@ GlobalWorkerOptions.workerSrc = import.meta.resolve('pdfjs-dist/legacy/build/pdf
 // path is what it actually expects for this specific option.
 const STANDARD_FONT_DATA_URL = fileURLToPath(import.meta.resolve('pdfjs-dist/standard_fonts/')) + '/'
 
-function buildThumbnailUrl(resourceId) {
+// The ?v= part changes whenever the picture changes, so phones that kept
+// an old (e.g. blank) cover in their cache fetch the new one.
+function buildThumbnailUrl(resourceId, fileId) {
   const base = (process.env.PUBLIC_API_BASE_URL || '').replace(/\/$/, '')
   if (!base) {
     console.warn('PUBLIC_API_BASE_URL is not set in .env — thumbnails will not load correctly across origins.')
   }
-  return `${base}/api/resources/${resourceId}/thumbnail`
+  const v = fileId ? `?v=${String(fileId).slice(-8)}` : ''
+  return `${base}/api/resources/${resourceId}/thumbnail${v}`
+}
+
+// A page counts as blank when almost nothing on it is darker than near-
+// white (or it is one flat colour). Catches empty first pages, which
+// gave books a plain white cover.
+export async function isBlankImage(buffer) {
+  const sharp = (await import('sharp')).default
+  const grey = sharp(buffer).flatten({ background: '#ffffff' }).greyscale()
+  const flat = await grey.clone().stats()
+  if (flat.channels[0].stdev < 3) return true
+  const inked = await grey.clone().threshold(235).stats()
+  const darkShare = 1 - inked.channels[0].mean / 255
+  return darkShare < 0.004
 }
 
 export function queuePreviewGeneration(resourceId, storedFile, mimeType, fileBuffer, clientThumbnail = null) {
@@ -128,6 +144,7 @@ async function generatePreview(resourceId, storedFile, mimeType, fileBuffer, cli
         author: meta.author,
         typeSlug: meta.type_slug,
         typeLabel: meta.type_label,
+        mimeType,
       })
       const uploaded = await uploadToStorage(
         { originalname: `${resourceId}-cover.png`, mimetype: 'image/png', buffer: pngBuffer },
@@ -151,7 +168,7 @@ async function generatePreview(resourceId, storedFile, mimeType, fileBuffer, cli
               est_watching_min = COALESCE($9, est_watching_min)
        WHERE id = $10`,
       [
-        buildThumbnailUrl(resourceId), result.thumbnailFileId,
+        buildThumbnailUrl(resourceId, result.thumbnailFileId), result.thumbnailFileId,
         result.pageCount || null, result.durationSeconds || null,
         result.widthPx || null, result.heightPx || null,
         result.pageCount ? Math.max(1, Math.round(result.pageCount * 1.5)) : null,
@@ -183,22 +200,146 @@ async function previewFromPdf(buffer) {
     standardFontDataUrl: STANDARD_FONT_DATA_URL,
   }).promise
 
-  const page = await pdf.getPage(1)
-  const unscaled = page.getViewport({ scale: 1 })
-  const targetWidth = 800
-  const scale = targetWidth / unscaled.width
-  const viewport = page.getViewport({ scale })
-
-  const canvas = createCanvas(Math.round(viewport.width), Math.round(viewport.height))
-  const context = canvas.getContext('2d')
-  await page.render({ canvasContext: context, viewport }).promise
-
-  return {
-    pngBuffer: canvas.toBuffer('image/png'),
-    pageCount: pdf.numPages,
-    widthPx: Math.round(viewport.width),
-    heightPx: Math.round(viewport.height),
+  // Use the first page that actually has something on it (up to page 6).
+  // Many scanned books open on an empty page; if every page tried is
+  // empty, no picture is returned and the designed cover card is used.
+  const lastTry = Math.min(pdf.numPages, 6)
+  let size = null
+  for (let n = 1; n <= lastTry; n++) {
+    const page = await pdf.getPage(n)
+    const unscaled = page.getViewport({ scale: 1 })
+    const viewport = page.getViewport({ scale: 800 / unscaled.width })
+    const canvas = createCanvas(Math.round(viewport.width), Math.round(viewport.height))
+    const context = canvas.getContext('2d')
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, canvas.width, canvas.height)
+    await page.render({ canvasContext: context, viewport }).promise
+    const pngBuffer = canvas.toBuffer('image/png')
+    size = { widthPx: canvas.width, heightPx: canvas.height }
+    page.cleanup?.()
+    if (!(await isBlankImage(pngBuffer))) {
+      return { pngBuffer, pageCount: pdf.numPages, ...size }
+    }
   }
+
+  return { pngBuffer: null, pageCount: pdf.numPages, ...(size || {}) }
+}
+
+// ---------------------------------------------------------------------
+// One-time repair for covers that came out blank before blank pages were
+// skipped. Walks documents oldest to newest, remembering how far it got
+// in app_settings, so each book is only checked once. Runs quietly in the
+// background, one book at a time.
+// ---------------------------------------------------------------------
+const COVER_CHECK_KEY = 'blank_cover_check_until'
+const DOC_TYPES = `(file_type = 'application/pdf' OR file_type LIKE 'application/msword%'
+  OR file_type LIKE 'application/vnd.openxmlformats-officedocument.%'
+  OR file_type = 'application/vnd.ms-powerpoint')`
+const MAX_REPAIR_BYTES = 80 * 1024 * 1024
+
+export async function repairBlankCovers({ batch = 40 } = {}) {
+  const { downloadFromStorage } = await import('./storage.js')
+  const mark = await query(`SELECT value FROM app_settings WHERE key = $1`, [COVER_CHECK_KEY])
+    .then((r) => r.rows[0]?.value || '1970-01-01T00:00:00Z')
+    .catch(() => null)
+  if (mark === null) return { checked: 0, fixed: 0 }
+
+  const { rows } = await query(
+    `SELECT id, file_id, file_type, file_size_bytes, thumbnail_file_id, created_at
+       FROM resources
+      WHERE thumbnail_file_id IS NOT NULL AND ${DOC_TYPES} AND created_at > $1
+      ORDER BY created_at ASC LIMIT $2`,
+    [mark, batch]
+  )
+
+  let fixed = 0
+  for (const row of rows) {
+    try {
+      const thumb = await downloadFromStorage(row.thumbnail_file_id)
+      if (await isBlankImage(thumb)) {
+        const tooBig = Number(row.file_size_bytes || 0) > MAX_REPAIR_BYTES
+        const isPdf = row.file_type === 'application/pdf'
+        const buffer = isPdf && !tooBig ? await downloadFromStorage(row.file_id) : null
+        // A too-big PDF goes straight to the designed cover card.
+        const mime = isPdf && tooBig ? 'application/x-cover-only' : row.file_type
+        await generatePreview(row.id, { fileId: row.file_id }, mime, buffer, null)
+        fixed++
+        console.log(`Cover repaired for resource ${row.id}`)
+      }
+    } catch (err) {
+      console.warn(`Cover check skipped for ${row.id}: ${err.message}`)
+    }
+    await query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [COVER_CHECK_KEY, new Date(row.created_at).toISOString()]
+    ).catch(() => {})
+  }
+  return { checked: rows.length, fixed, more: rows.length === batch }
+}
+
+// Audio uploads with no album art used to get the tall 600x800 card made
+// for documents (with the raw file name, often cut off). Those are swapped
+// for the square audio cover. Real album art is left alone.
+const AUDIO_CHECK_KEY = 'audio_cover_check_until'
+
+export async function repairAudioCovers({ batch = 40 } = {}) {
+  const { downloadFromStorage } = await import('./storage.js')
+  const sharp = (await import('sharp')).default
+  const mark = await query(`SELECT value FROM app_settings WHERE key = $1`, [AUDIO_CHECK_KEY])
+    .then((r) => r.rows[0]?.value || '1970-01-01T00:00:00Z')
+    .catch(() => null)
+  if (mark === null) return { checked: 0, fixed: 0 }
+
+  const { rows } = await query(
+    `SELECT r.id, r.title, r.author, r.thumbnail_file_id, r.created_at
+       FROM resources r
+      WHERE r.thumbnail_file_id IS NOT NULL AND r.file_type LIKE 'audio/%' AND r.created_at > $1
+      ORDER BY r.created_at ASC LIMIT $2`,
+    [mark, batch]
+  )
+
+  let fixed = 0
+  for (const row of rows) {
+    try {
+      const thumb = await downloadFromStorage(row.thumbnail_file_id)
+      const { width, height } = await sharp(thumb).metadata()
+      if (width === 600 && height === 800) {
+        const png = await generateCoverCard({ title: row.title, author: row.author, typeSlug: 'audio', mimeType: 'audio/mpeg' })
+        const up = await uploadToStorage({ originalname: `${row.id}-cover.png`, mimetype: 'image/png', buffer: png }, 'img')
+        await query(
+          `UPDATE resources SET thumbnail_file_id = $1, thumbnail_url = $2, thumbnail_status = 'ready' WHERE id = $3`,
+          [up.fileId, buildThumbnailUrl(row.id, up.fileId), row.id]
+        )
+        fixed++
+      }
+    } catch (err) {
+      console.warn(`Audio cover check skipped for ${row.id}: ${err.message}`)
+    }
+    await query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [AUDIO_CHECK_KEY, new Date(row.created_at).toISOString()]
+    ).catch(() => {})
+  }
+  return { checked: rows.length, fixed, more: rows.length === batch }
+}
+
+export function startBlankCoverRepair() {
+  const run = async () => {
+    try {
+      const d = await repairBlankCovers()
+      const a = await repairAudioCovers()
+      const r = { checked: d.checked + a.checked, fixed: d.fixed + a.fixed, more: d.more || a.more }
+      if (r.checked) console.log(`Cover check: ${r.checked} checked, ${r.fixed} fixed`)
+      // Keep going while there is more to check; otherwise look again in 6 hours.
+      setTimeout(run, r.more ? 30 * 1000 : 6 * 60 * 60 * 1000).unref?.()
+    } catch (err) {
+      console.warn('Blank cover check:', err.message)
+      setTimeout(run, 60 * 60 * 1000).unref?.()
+    }
+  }
+  setTimeout(run, 2 * 60 * 1000).unref?.()
 }
 
 // --- REAL implementation: embedded album art + duration, no ffmpeg needed. ---

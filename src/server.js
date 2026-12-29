@@ -51,6 +51,7 @@ import aiWorkerRoutes from './routes/aiWorker.js'
 import engagementRoutes from './routes/engagement.js'
 import { startNewsRefreshLoop } from './services/newsService.js'
 import { syncStarterNotes } from './services/podcasts.js'
+import { startBlankCoverRepair } from './services/previewQueue.js'
 import { recordEvent } from './services/systemEvents.js'
 
 // Safety net for anything that still somehow escapes express-async-errors
@@ -287,4 +288,5 @@ app.listen(PORT, () => {
   startFingerprintBackfill() // older books get a fingerprint, so re-uploads of them are caught
   // Plainer admin notes on the starter podcasts already added.
   setTimeout(() => syncStarterNotes().catch((err) => console.warn('Podcast notes:', err.message)), 60 * 1000).unref?.()
+  startBlankCoverRepair() // books whose cover came out as a blank white page get a proper one
 })

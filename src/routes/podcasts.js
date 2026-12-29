@@ -9,14 +9,16 @@ import { query } from '../db/pool.js'
 import { attachUser, requireAuth, requireRole } from '../middleware/auth.js'
 import { deleteFromStorage, downloadFromStorage, uploadToStorage } from '../services/storage.js'
 import {
-  addUploadEpisode, CATEGORIES, createRssShow, createUploadShow, podcastTablesReady, previewFeed, refreshIfStale,
+  addUploadEpisode, assertCategory, categoriesTableReady, createRssShow, forgetCategories, listCategories, createUploadShow, podcastTablesReady, previewFeed, refreshIfStale,
   refreshShow, searchItunes, spotifyLookup, updateCounts,
 } from '../services/podcasts.js'
 import { plainText } from '../services/podcastFeed.js'
+import { findMoment, likeEscape, searchWords } from '../services/podcastSearch.js'
 import { STARTER_PODCASTS } from '../data/starterPodcasts.js'
 
 const router = Router()
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CATEGORY_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/
 const isAdmin = (user) => user?.role === 'admin' || user?.role === 'superadmin'
 const adminOnly = requireRole('admin', 'superadmin')
 const lookupLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false })
@@ -73,7 +75,7 @@ function shapeShow(row, admin) {
 
 // GET /api/podcasts?category=sermons&q=faith
 router.get('/', async (req, res) => {
-  const category = CATEGORIES.includes(req.query.category) ? req.query.category : null
+  const category = CATEGORY_RE.test(String(req.query.category || '')) ? req.query.category : null
   const q = String(req.query.q || '').trim().slice(0, 80)
   const r = await query(
     `SELECT ${SHOW_FIELDS},
@@ -91,7 +93,7 @@ router.get('/', async (req, res) => {
 
 // GET /api/podcasts/episodes/new?category=&limit=20 — newest episodes of published shows.
 router.get('/episodes/new', async (req, res) => {
-  const category = CATEGORIES.includes(req.query.category) ? req.query.category : null
+  const category = CATEGORY_RE.test(String(req.query.category || '')) ? req.query.category : null
   const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50)
   const r = await query(
     `SELECT e.id, e.title, e.artwork_url, e.audio_url, e.resource_id, e.duration_seconds, e.published_at,
@@ -125,6 +127,56 @@ router.get('/continue', async (req, res) => {
     [req.user.id]
   )
   res.json({ items: r.rows })
+})
+
+// GET /api/podcasts/categories — the tabs. count = published shows in it.
+router.get('/categories', async (req, res) => {
+  const cats = await listCategories()
+  const r = await query(
+    `SELECT category, COUNT(*)::int AS n FROM podcast_shows
+      WHERE status = 'published' AND episode_count > 0 GROUP BY category`
+  )
+  const counts = Object.fromEntries(r.rows.map((x) => [x.category, x.n]))
+  res.json({ items: cats.map((c) => ({ ...c, count: counts[c.id] || 0 })), editable: await categoriesTableReady() })
+})
+
+// GET /api/podcasts/search?q=forgetting — shows, and the episodes that match,
+// with the part of the notes that matched and, if the notes give a time
+// for it, where to start playing.
+router.get('/search', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 80)
+  const words = searchWords(q)
+  if (!words.length) return res.json({ shows: [], episodes: [] })
+  const likes = words.map((w) => `%${likeEscape(w)}%`)
+
+  const shows = await query(
+    `SELECT ${SHOW_FIELDS} FROM podcast_shows s
+      WHERE s.status = 'published' AND s.episode_count > 0
+        AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) w
+                         WHERE (s.title || ' ' || s.owner_name || ' ' || s.description_text) NOT ILIKE w)
+      ORDER BY (s.title ILIKE $2) DESC, s.latest_episode_at DESC NULLS LAST
+      LIMIT 6`,
+    [likes, `%${likeEscape(q)}%`]
+  )
+
+  const eps = await query(
+    `SELECT e.id, e.title, e.description, e.artwork_url, e.audio_url, e.resource_id, e.duration_seconds, e.published_at,
+            s.id AS show_id, s.title AS show_title, s.artwork_url AS show_artwork_url,
+            (s.artwork_file_id IS NOT NULL) AS show_has_artwork_file, s.updated_at AS show_updated_at, s.source_type,
+            p.position_seconds, p.completed
+       FROM podcast_episodes e
+       JOIN podcast_shows s ON s.id = e.show_id AND s.status = 'published'
+       LEFT JOIN podcast_progress p ON p.episode_id = e.id AND p.user_id = $3
+      WHERE e.playable
+        AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) w
+                         WHERE (e.title || ' ' || regexp_replace(e.description, '<[^>]+>', ' ', 'g')) NOT ILIKE w)
+      ORDER BY (e.title ILIKE $2) DESC, e.published_at DESC NULLS LAST
+      LIMIT 20`,
+    [likes, `%${likeEscape(q)}%`, req.user.id]
+  )
+
+  const episodes = eps.rows.map(({ description, ...e }) => ({ ...e, description, match: findMoment({ title: e.title, description }, q, e.duration_seconds) }))
+  res.json({ shows: shows.rows, episodes })
 })
 
 // GET /api/podcasts/following
@@ -207,6 +259,89 @@ router.put('/episodes/:id/progress', async (req, res) => {
 })
 
 // ---------- managing (admins only) ----------
+
+// Icons a category can use (all already loaded by the site).
+const CATEGORY_ICONS = [
+  'podcasts', 'school', 'lightbulb', 'church', 'menu_book', 'auto_stories', 'science', 'psychology',
+  'self_improvement', 'groups', 'diversity_3', 'music_note', 'record_voice_over', 'volunteer_activism',
+  'favorite', 'work', 'history_edu', 'newspaper', 'public', 'agriculture', 'computer', 'money',
+  'language', 'emoji_events', 'local_library', 'headphones', 'radio', 'forum',
+]
+const slugify = (label) => String(label).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
+const cleanLabel = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+
+async function needCategoriesTable(res) {
+  if (await categoriesTableReady()) return true
+  res.status(409).json({ error: 'Run sql/2026-12-30_podcast_categories.sql in Supabase first.' })
+  return false
+}
+
+// GET /api/podcasts/admin/categories — with how many shows (any status) use each.
+router.get('/admin/categories', adminOnly, async (req, res) => {
+  const cats = await listCategories()
+  const r = await query(`SELECT category, COUNT(*)::int AS n FROM podcast_shows GROUP BY category`)
+  const counts = Object.fromEntries(r.rows.map((x) => [x.category, x.n]))
+  res.json({ items: cats.map((c) => ({ ...c, shows: counts[c.id] || 0 })), icons: CATEGORY_ICONS, editable: await categoriesTableReady() })
+})
+
+// POST /api/podcasts/admin/categories { label, icon? }
+router.post('/admin/categories', adminOnly, async (req, res) => {
+  if (!(await needCategoriesTable(res))) return
+  const label = cleanLabel(req.body?.label)
+  const id = slugify(label)
+  if (!label || !id) return res.status(400).json({ error: 'Give the category a name.' })
+  const icon = CATEGORY_ICONS.includes(req.body?.icon) ? req.body.icon : 'podcasts'
+  const r = await query(
+    `INSERT INTO podcast_categories (id, label, icon, sort_order)
+     VALUES ($1, $2, $3, COALESCE((SELECT MAX(sort_order) FROM podcast_categories), 0) + 10)
+     ON CONFLICT (id) DO NOTHING RETURNING id, label, icon, sort_order`,
+    [id, label, icon]
+  )
+  if (!r.rows[0]) return res.status(409).json({ error: `There's already a category called ${label}.` })
+  forgetCategories()
+  res.status(201).json({ item: { ...r.rows[0], shows: 0 } })
+})
+
+// PATCH /api/podcasts/admin/categories/:id { label?, icon?, move?: 'up' | 'down' }
+router.patch('/admin/categories/:id', adminOnly, async (req, res) => {
+  if (!(await needCategoriesTable(res))) return
+  const cats = await listCategories()
+  const at = cats.findIndex((c) => c.id === req.params.id)
+  if (at < 0) return res.status(404).json({ error: 'Category not found' })
+  const b = req.body || {}
+  if (b.label !== undefined || b.icon !== undefined) {
+    const label = b.label !== undefined ? cleanLabel(b.label) : cats[at].label
+    if (!label) return res.status(400).json({ error: 'Give the category a name.' })
+    const icon = b.icon !== undefined ? (CATEGORY_ICONS.includes(b.icon) ? b.icon : cats[at].icon) : cats[at].icon
+    await query(`UPDATE podcast_categories SET label = $2, icon = $3 WHERE id = $1`, [req.params.id, label, icon])
+  }
+  if (b.move === 'up' || b.move === 'down') {
+    const to = b.move === 'up' ? at - 1 : at + 1
+    if (to >= 0 && to < cats.length) {
+      // Swap the two, then re-number everything in order.
+      const order = cats.map((c) => c.id)
+      ;[order[at], order[to]] = [order[to], order[at]]
+      for (let i = 0; i < order.length; i++) {
+        await query(`UPDATE podcast_categories SET sort_order = $2 WHERE id = $1`, [order[i], (i + 1) * 10])
+      }
+    }
+  }
+  forgetCategories()
+  res.json({ ok: true })
+})
+
+// DELETE /api/podcasts/admin/categories/:id — only when no show uses it.
+router.delete('/admin/categories/:id', adminOnly, async (req, res) => {
+  if (!(await needCategoriesTable(res))) return
+  const used = await query(`SELECT COUNT(*)::int AS n FROM podcast_shows WHERE category = $1`, [req.params.id])
+  const n = used.rows[0].n
+  if (n) return res.status(409).json({ error: `${n} show${n === 1 ? '' : 's'} still in this category. Move ${n === 1 ? 'it' : 'them'} first.` })
+  const left = await query(`SELECT COUNT(*)::int AS n FROM podcast_categories`)
+  if (left.rows[0].n <= 1) return res.status(409).json({ error: 'Keep at least one category.' })
+  await query(`DELETE FROM podcast_categories WHERE id = $1`, [req.params.id])
+  forgetCategories()
+  res.json({ ok: true })
+})
 
 // GET /api/podcasts/admin/search?term=adeboye — Apple iTunes Search (free).
 router.get('/admin/search', adminOnly, lookupLimiter, async (req, res) => {
@@ -298,7 +433,7 @@ router.patch('/admin/shows/:id', adminOnly, async (req, res) => {
     edited.add('owner_name')
   }
   if (b.category !== undefined) {
-    if (!CATEGORIES.includes(b.category)) return res.status(400).json({ error: 'Choose Academics, Tutorials or Sermons' })
+    try { await assertCategory(b.category) } catch (err) { return res.status(400).json({ error: err.message }) }
     next.category = b.category
   }
   if (b.adminNote !== undefined) next.admin_note = String(b.adminNote).trim().slice(0, 300)
