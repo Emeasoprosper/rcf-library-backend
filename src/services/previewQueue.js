@@ -50,13 +50,17 @@ const STANDARD_FONT_DATA_URL = fileURLToPath(import.meta.resolve('pdfjs-dist/sta
 
 // The ?v= part changes whenever the picture changes, so phones that kept
 // an old (e.g. blank) cover in their cache fetch the new one.
-function buildThumbnailUrl(resourceId, fileId) {
+// card=1 marks a cover card the server drew itself (no real preview). The
+// student site then shows its own category cover instead; share links,
+// Bro Paul and admin pages still use the card. The thumbnail route
+// ignores the extra part.
+function buildThumbnailUrl(resourceId, fileId, { card = false } = {}) {
   const base = (process.env.PUBLIC_API_BASE_URL || '').replace(/\/$/, '')
   if (!base) {
     console.warn('PUBLIC_API_BASE_URL is not set in .env — thumbnails will not load correctly across origins.')
   }
-  const v = fileId ? `?v=${String(fileId).slice(-8)}` : ''
-  return `${base}/api/resources/${resourceId}/thumbnail${v}`
+  const params = [fileId ? `v=${String(fileId).slice(-8)}` : '', card ? 'card=1' : ''].filter(Boolean)
+  return `${base}/api/resources/${resourceId}/thumbnail${params.length ? `?${params.join('&')}` : ''}`
 }
 
 // A page counts as blank when almost nothing on it is darker than near-
@@ -150,7 +154,7 @@ async function generatePreview(resourceId, storedFile, mimeType, fileBuffer, cli
         { originalname: `${resourceId}-cover.png`, mimetype: 'image/png', buffer: pngBuffer },
         'img'
       )
-      result = { ...result, thumbnailFileId: uploaded.fileId }
+      result = { ...result, thumbnailFileId: uploaded.fileId, isCard: true }
     } catch (err) {
       console.error(`Cover generation failed for resource ${resourceId}:`, err)
     }
@@ -168,7 +172,7 @@ async function generatePreview(resourceId, storedFile, mimeType, fileBuffer, cli
               est_watching_min = COALESCE($9, est_watching_min)
        WHERE id = $10`,
       [
-        buildThumbnailUrl(resourceId, result.thumbnailFileId), result.thumbnailFileId,
+        buildThumbnailUrl(resourceId, result.thumbnailFileId, { card: !!result.isCard }), result.thumbnailFileId,
         result.pageCount || null, result.durationSeconds || null,
         result.widthPx || null, result.heightPx || null,
         result.pageCount ? Math.max(1, Math.round(result.pageCount * 1.5)) : null,
@@ -309,7 +313,7 @@ export async function repairAudioCovers({ batch = 40 } = {}) {
         const up = await uploadToStorage({ originalname: `${row.id}-cover.png`, mimetype: 'image/png', buffer: png }, 'img')
         await query(
           `UPDATE resources SET thumbnail_file_id = $1, thumbnail_url = $2, thumbnail_status = 'ready' WHERE id = $3`,
-          [up.fileId, buildThumbnailUrl(row.id, up.fileId), row.id]
+          [up.fileId, buildThumbnailUrl(row.id, up.fileId, { card: true }), row.id]
         )
         fixed++
       }
@@ -325,12 +329,61 @@ export async function repairAudioCovers({ batch = 40 } = {}) {
   return { checked: rows.length, fixed, more: rows.length === batch }
 }
 
+// One-time marking of cover cards drawn before card=1 existed. Reads only
+// each thumbnail's file name on Drive (cards are "<id>-cover.png"), so
+// nothing is downloaded. Keeps the link's own server address and ?v= part.
+const CARD_MARK_KEY = 'cover_card_mark_until'
+
+export async function markCoverCards({ batch = 40 } = {}) {
+  const { getStorageFileName } = await import('./storage.js')
+  const mark = await query(`SELECT value FROM app_settings WHERE key = $1`, [CARD_MARK_KEY])
+    .then((r) => r.rows[0]?.value || '1970-01-01T00:00:00Z')
+    .catch(() => null)
+  if (mark === null) return { checked: 0, fixed: 0 }
+
+  const { rows } = await query(
+    `SELECT id, thumbnail_file_id, created_at
+       FROM resources
+      WHERE thumbnail_file_id IS NOT NULL AND thumbnail_url IS NOT NULL
+        AND thumbnail_url NOT LIKE '%card=1%'
+        AND (file_type IS NULL OR file_type NOT LIKE 'video/%')
+        AND created_at > $1
+      ORDER BY created_at ASC LIMIT $2`,
+    [mark, batch]
+  )
+
+  let fixed = 0
+  for (const row of rows) {
+    try {
+      const name = await getStorageFileName(row.thumbnail_file_id)
+      if (name === `${row.id}-cover.png`) {
+        await query(
+          `UPDATE resources
+              SET thumbnail_url = thumbnail_url || CASE WHEN position('?' in thumbnail_url) > 0 THEN '&card=1' ELSE '?card=1' END
+            WHERE id = $1 AND thumbnail_url NOT LIKE '%card=1%'`,
+          [row.id]
+        )
+        fixed++
+      }
+    } catch (err) {
+      console.warn(`Cover card check skipped for ${row.id}: ${err.message}`)
+    }
+    await query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [CARD_MARK_KEY, new Date(row.created_at).toISOString()]
+    ).catch(() => {})
+  }
+  return { checked: rows.length, fixed, more: rows.length === batch }
+}
+
 export function startBlankCoverRepair() {
   const run = async () => {
     try {
       const d = await repairBlankCovers()
       const a = await repairAudioCovers()
-      const r = { checked: d.checked + a.checked, fixed: d.fixed + a.fixed, more: d.more || a.more }
+      const c = await markCoverCards()
+      const r = { checked: d.checked + a.checked + c.checked, fixed: d.fixed + a.fixed + c.fixed, more: d.more || a.more || c.more }
       if (r.checked) console.log(`Cover check: ${r.checked} checked, ${r.fixed} fixed`)
       // Keep going while there is more to check; otherwise look again in 6 hours.
       setTimeout(run, r.more ? 30 * 1000 : 6 * 60 * 60 * 1000).unref?.()

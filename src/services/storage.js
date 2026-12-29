@@ -55,6 +55,14 @@ export async function uploadToStorage(file, category = 'default', { makePublic =
   }
 }
 
+// Just the file's name (no download). Used to spot the server's own
+// drawn cover cards, which are saved as "<resource id>-cover.png".
+export async function getStorageFileName(fileId) {
+  const drive = await getDriveClient()
+  const response = await drive.files.get({ fileId, fields: 'name', supportsAllDrives: true })
+  return response.data.name || ''
+}
+
 export async function downloadFromStorage(fileId) {
   const drive = await getDriveClient()
   const response = await drive.files.get(
