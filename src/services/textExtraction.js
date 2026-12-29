@@ -1,10 +1,18 @@
 // rcf-library-backend/src/services/textExtraction.js
-// Full-text extraction for the Reading Space / AI features. Uses
-// pdfjs-dist (already proven in previewQueue.js), NOT pdf-parse.
-// Scanned/image-only files are flagged 'needs_ocr' for Phase 2.
+// Reads the text of a library file ONCE and keeps it, page by page, in
+// resource_pages (plus the old combined copy in resource_text.content, which
+// older code still reads). A file is read again only when its fingerprint
+// (resources.file_sha256) changes.
+//  - Normal PDFs (and Word/PowerPoint, converted to PDF): read by code, no AI.
+//  - Scanned PDFs, handwriting and images: NOT read here. They are marked
+//    'queued' and the AI reading queue (textQueue.js) reads them slowly,
+//    within a daily limit, on the Gemini free tier.
+// Uses pdfjs-dist (already proven in previewQueue.js), NOT pdf-parse.
+// Needs sql/2026-12-22_study_phase1_reading.sql.
+import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { query } from '../db/pool.js'
+import { pool, query } from '../db/pool.js'
 import { cleanTitle } from '../utils/titles.js'
 import { downloadFromStorage, convertOfficeFileToPdf } from './storage.js'
 
@@ -31,144 +39,186 @@ export async function pdfOwnTitle(buffer) {
 
 const MAX_PAGES = 400
 const MAX_CHARS = 600000
-const MIN_CHARS_PER_PAGE = 40 // below this average, the PDF is almost certainly scanned
+export const MIN_CHARS_PER_PAGE = 40 // below this average, the PDF is almost certainly scanned
 
-const OFFICE_MIME_TYPES = new Set([
+export const OFFICE_MIME_TYPES = new Set([
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 ])
 
-const OCR_MAX_PAGES = 30
-const OCR_MAX_BYTES = 15 * 1024 * 1024
-const OCR_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
+const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest('hex')
 
-// Reads scanned PDFs and images with Gemini. Returns text, or null if it
-// can't (no key, file too big, AI error) so the file stays 'needs_ocr'.
-async function ocrWithGemini(buffer, mimeType) {
-  const apiKey = process.env.GEMINI_API_KEY
-  if (!apiKey) return null
-  const bytes = Buffer.from(buffer)
-  if (bytes.length > OCR_MAX_BYTES) return null
-
-  const instruction =
-    mimeType === 'application/pdf'
-      ? 'Transcribe all text in this document exactly as written, including handwriting and text inside images or diagrams. Start every page with a line "--- page N ---" (N = page number) followed by that page\'s text. Output only the transcription.'
-      : 'Transcribe all text in this image exactly as written. Output only the transcription.'
-
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 120000)
-  try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${OCR_MODEL}:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            { parts: [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }, { text: instruction }] },
-          ],
-          generationConfig: { temperature: 0 },
-        }),
-        signal: controller.signal,
-      }
-    )
-    if (!response.ok) return null
-    const data = await response.json()
-    const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim()
-    return text.length >= MIN_CHARS_PER_PAGE ? text : null
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
+// Has sql/2026-12-22_study_phase1_reading.sql been run? Checked once.
+let tablesReady = null
+export async function readingTablesReady() {
+  if (tablesReady) return true
+  const r = await query(
+    `SELECT to_regclass('public.resource_pages') IS NOT NULL
+        AND to_regclass('public.ai_usage_daily') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'resource_text' AND column_name = 'source_sha256') AS ok`
+  )
+  tablesReady = r.rows[0].ok ? true : null
+  return Boolean(tablesReady)
 }
 
-async function extractPdfText(buffer) {
-  const pdf = await getDocument({
+function notReadyError() {
+  const err = new Error('Study reading is being upgraded. Please try again later.')
+  err.status = 409 // not 503: the site would think the server is down
+  return err
+}
+
+// Text of each page, read by code.
+async function extractPdfPages(buffer) {
+  // The loading task is what gets destroyed: this pdfjs version has no
+  // pdf.destroy() (calling it threw, so every PDF used to end up 'failed').
+  const task = getDocument({
     data: new Uint8Array(buffer),
     useWorkerFetch: false,
     isEvalSupported: false,
     standardFontDataUrl: STANDARD_FONT_DATA_URL,
-  }).promise
+  })
+  const pdf = await task.promise
 
   try {
     const pageCount = pdf.numPages
     const limit = Math.min(pageCount, MAX_PAGES)
-    const chunks = []
+    const pages = []
     let rawChars = 0
-    let pagesExtracted = 0
-
     for (let p = 1; p <= limit; p += 1) {
       const page = await pdf.getPage(p)
       const textContent = await page.getTextContent()
-      const text = textContent.items
-        .map((item) => item.str || '')
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim()
+      const text = textContent.items.map((item) => item.str || '').join(' ').replace(/\s+/g, ' ').trim()
       page.cleanup()
-      chunks.push(`--- page ${p} ---\n${text}`)
+      pages.push({ page: p, text })
       rawChars += text.length
-      pagesExtracted = p
       if (rawChars >= MAX_CHARS) break
     }
-
-    return { text: chunks.join('\n\n'), pageCount, pagesExtracted, rawChars }
+    return { pages, pageCount, rawChars }
   } finally {
-    await pdf.destroy().catch(() => {})
+    await task.destroy().catch(() => {})
   }
 }
 
-// Returns the final status: 'ready' | 'needs_ocr' | 'unsupported' | 'failed'
-export async function extractResourceText(resource) {
-  const { id, file_id: fileId, file_type: mimeType } = resource
-  let result
+// Saves the result of reading a file. pages = [{ page, text }] (empty unless ready).
+export async function saveReading(resourceId, { status, pages = [], pageCount = null, method = null, sourceSha = null, error = null }) {
+  // Postgres TEXT cannot hold NUL characters, and some PDFs contain them.
+  const clean = pages.map((p) => ({ page: p.page, text: String(p.text || '').replace(/\u0000/g, '') }))
+  const content = clean.map((p) => `--- page ${p.page} ---\n${p.text}`).join('\n\n').slice(0, MAX_CHARS)
+  const queued = status === 'queued'
 
+  const client = await pool.connect()
   try {
-    if (mimeType === 'application/pdf' || OFFICE_MIME_TYPES.has(mimeType)) {
-      const pdfBuffer =
-        mimeType === 'application/pdf'
-          ? await downloadFromStorage(fileId)
-          : await convertOfficeFileToPdf(fileId, mimeType)
-      const out = await extractPdfText(pdfBuffer)
-      const avg = out.pagesExtracted ? out.rawChars / out.pagesExtracted : 0
-      result = {
-        content: out.text,
-        pageCount: out.pageCount,
-        pagesExtracted: out.pagesExtracted,
-        status: avg >= MIN_CHARS_PER_PAGE ? 'ready' : 'needs_ocr',
-        error: null,
-      }
-      if (result.status === 'needs_ocr' && out.pageCount <= OCR_MAX_PAGES) {
-        const scanned = await ocrWithGemini(pdfBuffer, 'application/pdf')
-        if (scanned) result = { ...result, content: scanned, pagesExtracted: out.pageCount, status: 'ready' }
-      }
-    } else if (mimeType && mimeType.startsWith('image/')) {
-      const scanned = await ocrWithGemini(await downloadFromStorage(fileId), mimeType)
-      result = scanned
-        ? { content: `--- page 1 ---\n${scanned}`, pageCount: 1, pagesExtracted: 1, status: 'ready', error: null }
-        : { content: '', pageCount: 1, pagesExtracted: 0, status: 'needs_ocr', error: null }
-    } else {
-      result = { content: '', pageCount: null, pagesExtracted: 0, status: 'unsupported', error: null }
+    await client.query('BEGIN')
+    // A re-read replaces the old pages of THIS file only.
+    await client.query(`DELETE FROM resource_pages WHERE resource_id = $1`, [resourceId])
+    for (const p of clean) {
+      await client.query(
+        `INSERT INTO resource_pages (resource_id, page, text, method) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (resource_id, page) DO UPDATE SET text = EXCLUDED.text, method = EXCLUDED.method`,
+        [resourceId, p.page, p.text, method || 'code']
+      )
     }
+    await client.query(
+      `INSERT INTO resource_text (resource_id, content, char_count, page_count, pages_extracted, status, error,
+                                  extracted_at, source_sha256, method, attempts, next_try_at, queued_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, 0, NULL, CASE WHEN $10 THEN now() END, now())
+       ON CONFLICT (resource_id) DO UPDATE SET
+         content = EXCLUDED.content, char_count = EXCLUDED.char_count,
+         page_count = EXCLUDED.page_count, pages_extracted = EXCLUDED.pages_extracted,
+         status = EXCLUDED.status, error = EXCLUDED.error, extracted_at = now(),
+         source_sha256 = EXCLUDED.source_sha256, method = EXCLUDED.method,
+         attempts = CASE WHEN $10 THEN resource_text.attempts ELSE 0 END,
+         next_try_at = NULL,
+         queued_at = CASE WHEN $10 THEN COALESCE(resource_text.queued_at, now()) ELSE NULL END,
+         updated_at = now()`,
+      [resourceId, content, content.length, pageCount, clean.length, status, error, sourceSha, method, queued]
+    )
+    await client.query('COMMIT')
   } catch (err) {
-    result = { content: '', pageCount: null, pagesExtracted: 0, status: 'failed', error: String(err.message || err).slice(0, 300) }
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+// Status values a file can have and still not need reading again.
+const SETTLED = new Set(['ready', 'unsupported', 'queued', 'reading', 'needs_ocr', 'needs_review'])
+
+// Reads one resource if it hasn't been read (or its file changed).
+// resource = { id, file_id, file_type, file_sha256? }. force = read again anyway.
+// Returns the status: 'ready' | 'queued' | 'reading' | 'unsupported' | 'failed'
+// (the AI queue can later set 'needs_review': read, but an admin should look).
+export async function extractResourceText(resource, { force = false } = {}) {
+  if (!(await readingTablesReady())) throw notReadyError()
+  const { id, file_id: fileId, file_type: mimeType } = resource
+
+  const known = (
+    await query(
+      `SELECT t.status, t.source_sha256, r.file_sha256
+       FROM resources r LEFT JOIN resource_text t ON t.resource_id = r.id WHERE r.id = $1`,
+      [id]
+    )
+  ).rows[0]
+  const fileSha = resource.file_sha256 || known?.file_sha256 || null
+  // Already read from this same file (or read before fingerprints existed): reuse it.
+  if (!force && known?.status && SETTLED.has(known.status) && (!fileSha || !known.source_sha256 || known.source_sha256 === fileSha)) {
+    return known.status === 'needs_ocr' ? 'queued' : known.status
   }
 
-  // Postgres TEXT cannot hold NUL characters, and some PDFs contain them.
-  const content = result.content.replace(/\u0000/g, '')
+  let buffer
+  try {
+    if (mimeType === 'application/pdf' || OFFICE_MIME_TYPES.has(mimeType)) {
+      const original = await downloadFromStorage(fileId)
+      const sourceSha = sha256(original)
+      if (!known?.file_sha256) await query(`UPDATE resources SET file_sha256 = $2 WHERE id = $1 AND file_sha256 IS NULL`, [id, sourceSha])
+      buffer = mimeType === 'application/pdf' ? original : await convertOfficeFileToPdf(fileId, mimeType)
+      const out = await extractPdfPages(buffer)
+      const avg = out.pages.length ? out.rawChars / out.pages.length : 0
+      if (avg >= MIN_CHARS_PER_PAGE) {
+        await saveReading(id, { status: 'ready', pages: out.pages, pageCount: out.pageCount, method: 'code', sourceSha })
+        return 'ready'
+      }
+      // Scanned or handwritten: the AI reading queue takes it from here.
+      await saveReading(id, { status: 'queued', pageCount: out.pageCount, sourceSha })
+      return 'queued'
+    }
+    if (mimeType && mimeType.startsWith('image/')) {
+      await saveReading(id, { status: 'queued', pageCount: 1, sourceSha: fileSha })
+      return 'queued'
+    }
+    await saveReading(id, { status: 'unsupported', sourceSha: fileSha })
+    return 'unsupported'
+  } catch (err) {
+    await saveReading(id, { status: 'failed', sourceSha: fileSha, error: String(err.message || err).slice(0, 300) }).catch(() => {})
+    return 'failed'
+  }
+}
 
-  await query(
-    `INSERT INTO resource_text (resource_id, content, char_count, page_count, pages_extracted, status, error, extracted_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-     ON CONFLICT (resource_id) DO UPDATE SET
-       content = EXCLUDED.content, char_count = EXCLUDED.char_count,
-       page_count = EXCLUDED.page_count, pages_extracted = EXCLUDED.pages_extracted,
-       status = EXCLUDED.status, error = EXCLUDED.error, extracted_at = now()`,
-    [id, content, content.length, result.pageCount, result.pagesExtracted, result.status, result.error]
-  )
+// Pages of a resource that has been read: [{ page, text }].
+// Files read before pages were kept separately are split from the old copy.
+export async function getResourcePages(resourceId) {
+  if (!(await readingTablesReady())) {
+    const old = await query(`SELECT content FROM resource_text WHERE resource_id = $1 AND status = 'ready'`, [resourceId])
+    return splitPages(old.rows[0]?.content || '')
+  }
+  const r = await query(`SELECT page, text FROM resource_pages WHERE resource_id = $1 ORDER BY page`, [resourceId])
+  if (r.rows.length) return r.rows
+  const old = await query(`SELECT content FROM resource_text WHERE resource_id = $1 AND status = 'ready'`, [resourceId])
+  return splitPages(old.rows[0]?.content || '')
+}
 
-  return result.status
+export function splitPages(content) {
+  const marks = [...String(content).matchAll(/--- page (\d+) ---\n?/g)]
+  if (!marks.length) return content.trim() ? [{ page: 1, text: content.trim() }] : []
+  const pages = []
+  for (let i = 0; i < marks.length; i += 1) {
+    const start = marks[i].index + marks[i][0].length
+    const end = i + 1 < marks.length ? marks[i + 1].index : content.length
+    pages.push({ page: Number(marks[i][1]), text: content.slice(start, end).trim() })
+  }
+  return pages
 }

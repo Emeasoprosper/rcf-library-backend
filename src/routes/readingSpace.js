@@ -2,9 +2,10 @@
 import { Router } from 'express'
 import { query } from '../db/pool.js'
 import { attachUser, requireAuth } from '../middleware/auth.js'
+import { requireStudyOpen } from '../middleware/studyAccess.js'
 
 const router = Router()
-router.use(attachUser, requireAuth)
+router.use(attachUser, requireAuth, requireStudyOpen)
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_PLANS_PER_USER = 200

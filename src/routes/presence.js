@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { query } from '../db/pool.js'
 import { attachUser, requireAuth } from '../middleware/auth.js'
+import { forgetStudySwitch } from '../middleware/studyAccess.js'
 
 const router = Router()
 const SETTING_KEY = 'online_indicator_enabled'
@@ -57,6 +58,7 @@ router.patch('/study-space', attachUser, requireAuth, async (req, res) => {
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
     [STUDY_KEY, String(enabled)]
   )
+  forgetStudySwitch()
   res.json({ ok: true, enabled })
 })
 

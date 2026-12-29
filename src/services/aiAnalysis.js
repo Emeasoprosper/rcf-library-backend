@@ -59,9 +59,10 @@ async function callGemini(parts, prompt) {
     generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
   }
 
-  const response = await fetch(`${GEMINI_ENDPOINT}?key=${GEMINI_API_KEY}`, {
+  // Key in a header, never in the address (addresses end up in logs).
+  const response = await fetch(GEMINI_ENDPOINT, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
     body: JSON.stringify(body),
   })
 

@@ -31,12 +31,15 @@ import birthdaysRoutes from './routes/birthdays.js'
 import announcementMusicRoutes from './routes/announcementMusic.js'
 import readingSpaceRoutes from './routes/readingSpace.js'
 import studyToolsRoutes from './routes/studyTools.js'
+import aboutRoutes from './routes/about.js'
+import podcastRoutes from './routes/podcasts.js'
 import { startBirthdayEmailLoop } from './services/birthdayEmails.js'
 import { loadGmailConnection } from './services/mailer.js'
 import { startMemberReach, checkUnsubscribe } from './services/memberReach.js'
 import { query as dbQuery } from './db/pool.js'
 import { startAiLibrary } from './services/aiLibrary.js'
 import { startFingerprintBackfill } from './services/duplicates.js'
+import { startTextQueue } from './services/textQueue.js'
 import shareLandingRoutes from './routes/shareLanding.js'
 import shareTokenRoutes from './routes/shareToken.js'
 import sitemapRoutes from './routes/sitemap.js'
@@ -236,6 +239,8 @@ app.use('/api/presence', presenceRoutes)
 app.use('/api/birthdays', birthdaysRoutes)
 app.use('/api/reading-space', readingSpaceRoutes)
 app.use('/api/study', studyToolsRoutes)
+app.use('/api/about', aboutRoutes)
+app.use('/api/podcasts', podcastRoutes)
 app.use('/api/external', externalBooksRoutes)
 app.use('/api/bot', botRoutes)
 // Your own AI on Kaggle writing lecture notes (key-protected).
@@ -275,5 +280,6 @@ app.listen(PORT, () => {
   startMemberReach() // weekly round-up, we-miss-you reminders
   // Picks up AI lecture-note jobs left unfinished by a restart.
   startAiLibrary()
+  startTextQueue() // Study space: reads library files once, scanned ones by AI within a daily limit
   startFingerprintBackfill() // older books get a fingerprint, so re-uploads of them are caught
 })

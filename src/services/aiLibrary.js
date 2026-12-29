@@ -788,9 +788,9 @@ async function classifyMaterial({ files, caption }) {
 
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: MATERIAL_CHECK }] },
         contents: [{ role: 'user', parts }],
